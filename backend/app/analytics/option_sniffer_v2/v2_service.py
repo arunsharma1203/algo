@@ -116,6 +116,7 @@ class OptionSnifferV2Service:
         db_path: Optional[str] = None,
         intraday_candle_fetcher_fn: Optional[Callable[[str], List[Any]]] = None,
         contract_catalog_fn: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+        futures_meta_provider_fn: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     ) -> None:
         self._op_lock = threading.RLock()
         self.config, self.config_hash = load_v2_preregistration()
@@ -123,10 +124,16 @@ class OptionSnifferV2Service:
         self.engine_version: str = str(self.config.get("engine_version") or "2.2.0-causal")
         self.intraday_candle_fetcher_fn = intraday_candle_fetcher_fn
         self.contract_catalog_fn = contract_catalog_fn
+        self.futures_meta_provider_fn = futures_meta_provider_fn
         self._last_intraday_backfill_epoch: float = 0.0
+        self._last_catalog_refresh_session: Optional[str] = None
         self._last_dte2_pin_check_epoch: float = 0.0
         self._last_dte2_pin_atm: float = 0.0
         self._dte2_watchlist_pkg_id: str = "__V2_BOOK_B_DTE2_WATCHLIST__"
+        self._external_live_pkg_slot: str = "__V2_EXTERNAL_ACTIVE_PINS__"
+        self._external_active_contracts_providers: List[Callable[[], List[Dict[str, Any]]]] = []
+        self._known_catalog_expiries: Set[str] = set()
+        self._known_catalog_session: Optional[str] = None
 
         # Never auto-create DB file during cold init / GET!
         self.store = V2LedgerStore(db_path=db_path, auto_create=False)
@@ -378,6 +385,58 @@ class OptionSnifferV2Service:
             except Exception as exc:
                 logger.error(f"[V2] Isolated lifecycle listener error (paper engine unaffected): {exc}")
 
+    def register_external_active_contracts_provider(
+        self, provider: Callable[[], List[Dict[str, Any]]]
+    ) -> None:
+        with self._lifecycle_lock:
+            if provider not in self._external_active_contracts_providers:
+                self._external_active_contracts_providers.append(provider)
+
+    def unregister_external_active_contracts_provider(
+        self, provider: Callable[[], List[Dict[str, Any]]]
+    ) -> None:
+        with self._lifecycle_lock:
+            if provider in self._external_active_contracts_providers:
+                self._external_active_contracts_providers.remove(provider)
+
+    def _collect_external_active_contracts(self) -> List[Dict[str, Any]]:
+        with self._lifecycle_lock:
+            providers = list(self._external_active_contracts_providers)
+        out: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for prov in providers:
+            try:
+                for c in prov() or []:
+                    if isinstance(c, dict) and c.get("instrument_key"):
+                        ik = str(c["instrument_key"]).strip()
+                        if ik and ik not in seen:
+                            seen.add(ik)
+                            out.append(dict(c))
+            except Exception:
+                continue
+        return out
+
+    def _sync_priority_keys_locked(self) -> None:
+        ext_contracts = self._collect_external_active_contracts()
+        combined = list(self.simulator.open_packages.values()) + [
+            {"legs_state": {"long_leg": c}} for c in ext_contracts
+        ]
+        self.feed_consumer.set_priority_keys(compute_v2_priority_keys(combined))
+
+    def refresh_external_active_pins(self) -> Dict[str, Any]:
+        with self._op_lock:
+            ext_contracts = self._collect_external_active_contracts()
+            res = self.subscription_registry.sync_for_package(
+                package_id=self._external_live_pkg_slot,
+                contracts=ext_contracts,
+                stream_manager=self._stream_mgr_ref,
+                existing_stream_keys_fn=self._existing_v1_stream_keys,
+                subscribe_additive_fn=self._subscribe_v2_only_additive,
+                unpin_v2_only_fn=self._unpin_v2_only_keys,
+            )
+            self._sync_priority_keys_locked()
+            return res
+
     def _on_package_opened(self, package_id: str, contracts: List[Dict[str, Any]]) -> None:
         mgr = self._stream_mgr_ref
         self.subscription_registry.acquire_for_package(
@@ -387,9 +446,7 @@ class OptionSnifferV2Service:
             existing_stream_keys_fn=self._existing_v1_stream_keys,
             subscribe_additive_fn=self._subscribe_v2_only_additive,
         )
-        self.feed_consumer.set_priority_keys(
-            compute_v2_priority_keys(list(self.simulator.open_packages.values()))
-        )
+        self._sync_priority_keys_locked()
 
     def _on_package_closed(self, package_id: str) -> None:
         mgr = self._stream_mgr_ref
@@ -398,9 +455,7 @@ class OptionSnifferV2Service:
             stream_manager=mgr,
             unpin_v2_only_fn=self._unpin_v2_only_keys,
         )
-        self.feed_consumer.set_priority_keys(
-            compute_v2_priority_keys(list(self.simulator.open_packages.values()))
-        )
+        self._sync_priority_keys_locked()
 
     def start_parallel_collector(
         self,
@@ -424,6 +479,19 @@ class OptionSnifferV2Service:
                     self._listener_attached = True
                 except Exception as exc:
                     logger.warning(f"[V2] Passive listener registration failed: {exc}")
+
+            for pkg_id, pkg in list((self.simulator.open_packages or {}).items()):
+                ls = pkg.get("legs_state") or {}
+                pkg_contracts: List[Dict[str, Any]] = []
+                for k_leg in ("long_leg", "wing_leg", "short_leg", "short_target"):
+                    leg_d = ls.get(k_leg)
+                    if isinstance(leg_d, dict) and leg_d.get("instrument_key"):
+                        pkg_contracts.append(dict(leg_d))
+                if pkg_contracts:
+                    self._on_package_opened(str(pkg_id), pkg_contracts)
+            self.refresh_external_active_pins()
+            sess_boot = self.unified_engine.session_date or to_ist_aware(datetime.now()).strftime("%Y-%m-%d")
+            self._refresh_known_catalog_expiries_locked(sess_boot, fetch_catalog=False)
 
             is_stream_live = self._is_stream_mgr_active(mgr)
             if self.simulator.is_booking_halted():
@@ -558,15 +626,67 @@ class OptionSnifferV2Service:
             logger.debug(f"[V2] Intraday 1m candle backfill skipped ({instrument_key}): {exc}")
         return []
 
-    def _default_fetch_nifty_option_catalog(self) -> List[Dict[str, Any]]:
-        """Reads cached NIFTY option contract master via shared OptionContractDiscovery."""
+    def _default_fetch_nifty_option_catalog(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        """Reads cached (or morning-refreshed) NIFTY option contract master via OptionContractDiscovery."""
         try:
             from app.analytics.option_sniffer.option_contract_discovery import OptionContractDiscovery
 
-            return list(OptionContractDiscovery.fetch_raw_contracts("NIFTY", force_refresh=False) or [])
+            return list(OptionContractDiscovery.fetch_raw_contracts("NIFTY", force_refresh=force_refresh) or [])
         except Exception as exc:
-            logger.debug(f"[V2] NIFTY option catalog read skipped: {exc}")
+            logger.debug(f"[V2] NIFTY option catalog read skipped (force_refresh={force_refresh}): {exc}")
+            if force_refresh:
+                try:
+                    from app.analytics.option_sniffer.option_contract_discovery import OptionContractDiscovery
+
+                    return list(OptionContractDiscovery.fetch_raw_contracts("NIFTY", force_refresh=False) or [])
+                except Exception:
+                    return []
             return []
+
+    def _resolve_active_nifty_futures_meta_locked(self) -> Optional[Dict[str, Any]]:
+        """Resolves front-month NIFTY futures contract metadata matching OptionStreamManager."""
+        if callable(self.futures_meta_provider_fn):
+            try:
+                m = self.futures_meta_provider_fn()
+                if isinstance(m, dict) and m.get("instrument_key"):
+                    return dict(m)
+            except Exception:
+                pass
+        lf = self.unified_engine.latest_fut_q
+        if isinstance(lf, dict) and lf.get("instrument_key") and lf.get("expiry"):
+            return {
+                "instrument_key": str(lf["instrument_key"]),
+                "trading_symbol": str(lf.get("trading_symbol") or lf["instrument_key"]),
+                "underlying": "NIFTY",
+                "expiry": str(lf["expiry"])[:10],
+            }
+        mgr = self._stream_mgr_ref
+        if mgr is not None and isinstance(getattr(mgr, "_futures_quotes", None), dict):
+            fm = mgr._futures_quotes.get("NIFTY")
+            if isinstance(fm, dict) and fm.get("instrument_key") and fm.get("expiry"):
+                return {
+                    "instrument_key": str(fm["instrument_key"]),
+                    "trading_symbol": str(fm.get("trading_symbol") or fm["instrument_key"]),
+                    "underlying": "NIFTY",
+                    "expiry": str(fm["expiry"])[:10],
+                }
+        try:
+            from app.analytics.option_sniffer.option_contract_discovery import OptionContractDiscovery
+
+            fmap = OptionContractDiscovery.discover_front_futures(allow_network=False) or {}
+            slots = fmap.get("NIFTY") or {}
+            if isinstance(slots, dict):
+                cand = slots.get("front") or slots.get("CURRENT") or slots.get("NEAR")
+                if isinstance(cand, dict) and cand.get("instrument_key") and cand.get("expiry"):
+                    return {
+                        "instrument_key": str(cand["instrument_key"]),
+                        "trading_symbol": str(cand.get("trading_symbol") or cand["instrument_key"]),
+                        "underlying": "NIFTY",
+                        "expiry": str(cand["expiry"])[:10],
+                    }
+        except Exception:
+            pass
+        return None
 
     def _maybe_backfill_intraday_spot_bars_locked(
         self,
@@ -574,8 +694,8 @@ class OptionSnifferV2Service:
         inside_writer_session: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """
-        Causal 1m Spot & VIX backfill for late logins or morning restarts so ORB30/ADX/ER
-        recover cleanly without lookahead (`bar_close_ms <= now_ms` strictly enforced).
+        Causal 1m Spot, VIX & 09:15..09:29 Open-Basis backfill for late logins or morning restarts
+        so ORB30/ADX/ER and median opening basis recover without lookahead (`bar_close_ms <= now_ms`).
         """
         fetcher = self.intraday_candle_fetcher_fn
         enabled = (fetcher is not None) or (
@@ -600,7 +720,8 @@ class OptionSnifferV2Service:
         bars = self.unified_engine.completed_bars if self.unified_engine.session_date == session_d else []
         has_0915 = any(b["bar_open_ts"][11:16] == "09:15" for b in bars)
         needs_bf = (not has_0915) or (len(bars) < expected_completed) or (self.unified_engine.sequence_gap_count > 0)
-        if not needs_bf:
+        needs_basis_bf = (now_hhmm >= 930) and (self.unified_engine.open_basis_ref is None)
+        if not needs_bf and not needs_basis_bf:
             return None
 
         now_epoch = time.time()
@@ -610,7 +731,7 @@ class OptionSnifferV2Service:
 
         fn = fetcher or self._default_fetch_intraday_1m_candles
         spot_raw = fn("NSE_INDEX|Nifty 50") or []
-        vix_raw = fn("NSE_INDEX|India VIX") or []
+        vix_raw = (fn("NSE_INDEX|India VIX") or []) if needs_bf else []
 
         def _parse_rows(rows: List[Any]) -> List[Tuple[Any, float, float, float, float]]:
             out: List[Tuple[Any, float, float, float, float]] = []
@@ -627,20 +748,77 @@ class OptionSnifferV2Service:
         if not spot_tuples:
             return None
 
+        fut_meta = self._resolve_active_nifty_futures_meta_locked() if needs_basis_bf else None
+        fut_tuples: List[Tuple[Any, float, float, float, float]] = []
+        if fut_meta and fut_meta.get("instrument_key"):
+            fut_tuples = _parse_rows(fn(str(fut_meta["instrument_key"])) or [])
+
+        res_bf: Dict[str, Any] = {"inserted_count": 0}
+        res_basis: Optional[Dict[str, Any]] = None
         if inside_writer_session:
-            res_bf = self.unified_engine.backfill_missing_completed_bars(
-                session_d, spot_tuples, vix_tuples, now_ms=now_ms
-            )
-        else:
-            self.store.ensure_initialized()
-            with self.store.writer_session():
+            if needs_bf:
                 res_bf = self.unified_engine.backfill_missing_completed_bars(
                     session_d, spot_tuples, vix_tuples, now_ms=now_ms
                 )
+            if needs_basis_bf and fut_meta and fut_tuples:
+                res_basis = self.unified_engine.backfill_open_basis_from_1m_candles(
+                    session_d, spot_tuples, fut_tuples, fut_meta, now_ms=now_ms
+                )
+        else:
+            self.store.ensure_initialized()
+            with self.store.writer_session():
+                if needs_bf:
+                    res_bf = self.unified_engine.backfill_missing_completed_bars(
+                        session_d, spot_tuples, vix_tuples, now_ms=now_ms
+                    )
+                if needs_basis_bf and fut_meta and fut_tuples:
+                    res_basis = self.unified_engine.backfill_open_basis_from_1m_candles(
+                        session_d, spot_tuples, fut_tuples, fut_meta, now_ms=now_ms
+                    )
 
         if int(res_bf.get("sequence_gap_count", 1) or 0) == 0 and int(res_bf.get("inserted_count") or 0) > 0:
             self.feed_consumer.clear_uncertainty("MINUTE_BAR_GAP_")
+        if isinstance(res_basis, dict):
+            res_bf["open_basis_recovery"] = res_basis
         return res_bf
+
+    def _refresh_known_catalog_expiries_locked(
+        self,
+        session_d: str,
+        *,
+        fetch_catalog: bool = False,
+    ) -> List[Dict[str, Any]]:
+        if not session_d:
+            return []
+        cat_fn = self.contract_catalog_fn
+        if cat_fn is None and is_testing_environment():
+            return []
+        if not fetch_catalog and self._known_catalog_session == session_d and self._known_catalog_expiries:
+            return []
+        force_cat = cat_fn is None and self._last_catalog_refresh_session != session_d
+        raw_catalog = (
+            cat_fn()
+            if cat_fn is not None
+            else self._default_fetch_nifty_option_catalog(force_refresh=force_cat)
+        )
+        if not raw_catalog:
+            return []
+        if force_cat:
+            self._last_catalog_refresh_session = session_d
+        expiries: Set[str] = set()
+        for item in raw_catalog:
+            if not isinstance(item, dict):
+                continue
+            exp_s = str(item.get("expiry") or "").strip()[:10]
+            ot_s = str(item.get("instrument_type") or item.get("option_type") or "").upper().strip()
+            ik = str(item.get("instrument_key") or "").strip()
+            u_val = str(item.get("underlying_symbol") or item.get("underlying") or "NIFTY").upper().strip()
+            if ik and exp_s >= session_d and ot_s in ("CE", "PE") and u_val == "NIFTY":
+                expiries.add(exp_s)
+        if expiries:
+            self._known_catalog_expiries = expiries
+            self._known_catalog_session = session_d
+        return list(raw_catalog)
 
     def _maybe_ensure_book_b_dte2_watchlist_pins_locked(self, now_ms: int) -> None:
         """
@@ -658,6 +836,7 @@ class OptionSnifferV2Service:
 
         mgr = self._stream_mgr_ref
         session_d, _, _, _, now_hhmm = bar_open_label_from_ms(now_ms)
+        self._refresh_known_catalog_expiries_locked(session_d, fetch_catalog=False)
         if not is_nse_trading_session(session_d) or now_hhmm > 1320:
             # Release Book B + Book A Intraday watchlist pins after 13:20 entry window closes
             self.subscription_registry.sync_for_package(
@@ -727,7 +906,7 @@ class OptionSnifferV2Service:
                 if exp >= session_d and min_dte <= trading_sessions_between(session_d, exp) <= max_dte
             }
         )
-        raw_catalog = cat_fn() if cat_fn is not None else self._default_fetch_nifty_option_catalog()
+        raw_catalog = self._refresh_known_catalog_expiries_locked(session_d, fetch_catalog=True)
         if not raw_catalog and v1_dte2_expiries:
             v1_exp = v1_dte2_expiries[0]
             if all((v1_exp, k, ot) in v1_covered_by_tuple for k in target_strikes_b for ot in ("CE", "PE")):
@@ -774,6 +953,7 @@ class OptionSnifferV2Service:
                 "lot_size": int(item.get("lot_size") or default_lot),
             }
 
+        self._known_catalog_expiries = {exp for (exp, _, _) in catalog_by_tuple.keys()}
         cand_expiries_b = sorted(
             {
                 exp
@@ -1532,6 +1712,43 @@ class OptionSnifferV2Service:
             "combined": _book_pnl_bucket({V2_BOOK_A_INTRADAY_CREDIT_SPEC["book_id"], "V2_BOOK_B_PAID_FLOW"}),
         }
 
+        sess_read = self.unified_engine.session_date or today_ist
+        known_expiries = sorted(
+            {
+                e
+                for e in ({k[0] for k in self.unified_engine.opt_contracts.keys()} | self._known_catalog_expiries)
+                if e >= sess_read
+            }
+        )
+        nearest_exp_ro = known_expiries[0] if known_expiries else None
+        nearest_cal_dte_ro = (
+            (date.fromisoformat(nearest_exp_ro) - date.fromisoformat(sess_read)).days
+            if nearest_exp_ro
+            else None
+        )
+        min_dte_b_ro = int(self.config["books"]["V2_BOOK_B_PAID_FLOW"]["min_trading_dte"])
+        max_dte_b_ro = int(self.config["books"]["V2_BOOK_B_PAID_FLOW"].get("max_trading_dte", 12))
+        target_b_exp_ro = next(
+            (e for e in known_expiries if min_dte_b_ro <= trading_sessions_between(sess_read, e) <= max_dte_b_ro),
+            None,
+        )
+        target_b_tdte_ro = trading_sessions_between(sess_read, target_b_exp_ro) if target_b_exp_ro else None
+        open_basis_ro = self.unified_engine.open_basis_ref or {}
+        wl_pins_cnt = len(
+            (hygiene.get("subscription_registry") or {}).get("by_package", {}).get(self._dte2_watchlist_pkg_id, [])
+        )
+        session_readiness = {
+            "session_date": sess_read,
+            "open_basis_ready": bool(open_basis_ro.get("ok")),
+            "open_basis_pts": open_basis_ro.get("basis_pts"),
+            "open_basis_aggregation": open_basis_ro.get("aggregation"),
+            "dte2_watchlist_pinned_count": wl_pins_cnt,
+            "book_a_nearest_expiry": nearest_exp_ro,
+            "book_a_nearest_cal_dte": nearest_cal_dte_ro,
+            "book_b_target_expiry": target_b_exp_ro,
+            "book_b_target_tdte": target_b_tdte_ro,
+        }
+
         return {
             "service_name": "V2 Option Sniffer",
             "package": "option_sniffer_v2",
@@ -1542,6 +1759,8 @@ class OptionSnifferV2Service:
             "paper_execution_mode": paper_mode,
             "lots_per_book": lots_per_book,
             "effective_max_capital_reserved_inr": eff_max_reserved,
+            "runtime_provenance": dict(self.unified_engine.runtime_provenance),
+            "session_readiness": session_readiness,
             "warmup_20d_ready": bool(prior_hist_ro.get("warmup_ready")),
             "warmup_prior_days_count": int(prior_hist_ro.get("prior_days_count") or 0),
             "vrp_telemetry": vrp_telemetry,

@@ -15,7 +15,9 @@ import math
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from app.analytics.option_sniffer_v2.v2_config import trading_sessions_between
 
 
 _WEIGHTS_PATH = Path(__file__).resolve().parent / "v2_har_breach_weights_v1.json"
@@ -103,6 +105,7 @@ def load_prior_nifty_daily_history_readonly(
     """
     by_date: Dict[str, Dict[str, Any]] = {}
 
+    all_raw_bar_dates: Set[str] = set()
     # 1. Read completed prior sessions from read-only market_data.db continuous_index_ohlcv
     mdb_file = Path(market_db_path) if market_db_path else _DEFAULT_MARKET_DB_PATH
     if mdb_file.exists():
@@ -111,39 +114,42 @@ def load_prior_nifty_daily_history_readonly(
             conn = sqlite3.connect(f"file:{mdb_file}?mode=ro", uri=True)
             rows = conn.execute(
                 """
-                SELECT timestamp, close
+                SELECT timestamp, open, close
                 FROM continuous_index_ohlcv
                 WHERE ticker IN ('NIFTY', 'Nifty 50', 'NIFTY 50')
                   AND substr(timestamp, 1, 10) < ?
-                  AND close > 0
+                  AND close > 0 AND open > 0
                 ORDER BY timestamp ASC
                 """,
                 (str(current_session_date),),
             ).fetchall()
-            bars_by_dt: Dict[str, List[Tuple[str, float]]] = {}
-            for ts_raw, close_val in rows:
+            bars_by_dt: Dict[str, List[Tuple[str, float, float]]] = {}
+            for ts_raw, open_val, close_val in rows:
                 ts_norm = str(ts_raw)[:19].replace("T", " ")
                 dt_k = ts_norm[:10]
                 hm = ts_norm[11:16]
                 if "09:15" <= hm <= "15:29":
-                    bars_by_dt.setdefault(dt_k, []).append((ts_norm, float(close_val)))
+                    all_raw_bar_dates.add(dt_k)
+                    bars_by_dt.setdefault(dt_k, []).append((ts_norm, float(open_val), float(close_val)))
             for dt_k, seq in bars_by_dt.items():
                 if len(seq) < 120:
                     continue
                 seq.sort(key=lambda x: x[0])
                 r2_sum = 0.0
                 for idx in range(1, len(seq)):
-                    prev_c = seq[idx - 1][1]
-                    cur_c = seq[idx][1]
+                    prev_c = seq[idx - 1][2]
+                    cur_c = seq[idx][2]
                     if prev_c > 0.0 and cur_c > 0.0:
                         lr = math.log(cur_c / prev_c)
                         r2_sum += lr * lr
                 n_ret = max(1, len(seq) - 1)
                 rv_d = math.sqrt(252.0 * (374.0 / float(n_ret)) * r2_sum) * 100.0
+                spot_open_0915 = round(seq[0][1], 4) if seq[0][0][11:16] == "09:15" else None
                 by_date[dt_k] = {
                     "session_date": dt_k,
                     "rv_ann_pct": round(rv_d, 4),
-                    "spot_close": round(seq[-1][1], 4),
+                    "spot_open": spot_open_0915,
+                    "spot_close": round(seq[-1][2], 4),
                     "vix_close": None,
                     "source": "market_data.db",
                 }
@@ -168,11 +174,14 @@ def load_prior_nifty_daily_history_readonly(
                 if not dt_k or dt_k >= str(current_session_date):
                     continue
                 rv_val = r.get("rv_ann_pct")
+                so_val = r.get("spot_open")
                 sp_val = r.get("spot_close")
                 vx_val = r.get("vix_close")
                 existing = by_date.get(dt_k, {"session_date": dt_k, "source": "osv2_ledger"})
                 if rv_val is not None and float(rv_val) > 0.0:
                     existing["rv_ann_pct"] = float(rv_val)
+                if so_val is not None and float(so_val) > 0.0:
+                    existing["spot_open"] = float(so_val)
                 if sp_val is not None and float(sp_val) > 0.0:
                     existing["spot_close"] = float(sp_val)
                 if vx_val is not None and float(vx_val) > 0.0:
@@ -193,6 +202,44 @@ def load_prior_nifty_daily_history_readonly(
     sma20 = (sum(closes[-20:]) / 20.0) if len(closes) >= 20 else None
     vix_sma10 = (sum(vixes[-10:]) / 10.0) if len(vixes) >= 10 else None
 
+    r_on_raw_list: List[float] = []
+    r_on_clip_list: List[float] = []
+    last_gap_session_date: Optional[str] = None
+    for i in range(1, len(ordered)):
+        prev_dt = str(ordered[i - 1]["session_date"])
+        cur_dt = str(ordered[i]["session_date"])
+        if trading_sessions_between(prev_dt, cur_dt) != 1:
+            continue
+        if any(prev_dt < d < cur_dt for d in all_raw_bar_dates):
+            continue
+        prev_c = ordered[i - 1].get("spot_close")
+        cur_o = ordered[i].get("spot_open")
+        if prev_c is not None and cur_o is not None and float(prev_c) > 0.0 and float(cur_o) > 0.0:
+            r_on = math.log(float(cur_o) / float(prev_c))
+            r_on_raw_list.append(r_on)
+            r_on_clip_list.append(max(-0.035, min(0.035, r_on)))
+            last_gap_session_date = cur_dt
+    overnight_rv20_pct: Optional[float] = None
+    overnight_rv20_raw_pct: Optional[float] = None
+    overnight_gaps_count = 0
+    if len(r_on_clip_list) >= 5:
+        tail_c = r_on_clip_list[-20:]
+        tail_r = r_on_raw_list[-20:]
+        overnight_gaps_count = len(tail_c)
+        overnight_rv20_pct = round(
+            math.sqrt(252.0 * (sum(x * x for x in tail_c) / float(len(tail_c)))) * 100.0, 4
+        )
+        overnight_rv20_raw_pct = round(
+            math.sqrt(252.0 * (sum(x * x for x in tail_r) / float(len(tail_r)))) * 100.0, 4
+        )
+    if ordered and (
+        last_gap_session_date is None
+        or trading_sessions_between(last_gap_session_date, str(ordered[-1]["session_date"])) > 5
+    ):
+        overnight_rv20_pct = None
+        overnight_rv20_raw_pct = None
+        overnight_gaps_count = 0
+
     return {
         "current_session_date": str(current_session_date),
         "session_dates": [x["session_date"] for x in ordered],
@@ -205,6 +252,9 @@ def load_prior_nifty_daily_history_readonly(
         "rv20": round(rv20, 4) if rv20 is not None else None,
         "sma20": round(sma20, 4) if sma20 is not None else None,
         "vix_sma10": round(vix_sma10, 4) if vix_sma10 is not None else None,
+        "overnight_rv20_pct": overnight_rv20_pct,
+        "overnight_rv20_raw_pct": overnight_rv20_raw_pct,
+        "overnight_gaps_count": overnight_gaps_count,
     }
 
 
@@ -301,6 +351,22 @@ def compute_vrp_metrics(
     if spot_close and spot_close > 0.0 and atm_iv_pct is not None:
         iv_1sigma_pts = round(float(spot_close) * (atm_iv_pct / 100.0) * math.sqrt(rem_to_1515 / (375.0 * 252.0)), 2)
 
+    f_today = rem_mins_today / 375.0
+    n_on = max(0, int(trading_dte))
+    d_rem = float(n_on)
+    overnight_vol_20d_pct = prior_history.get("overnight_rv20_pct")
+    horizon_fair_total_vol_pct: Optional[float] = None
+    vrp_ratio_horizon_matched: Optional[float] = None
+    if har_rv_pct is not None and (n_on == 0 or overnight_vol_20d_pct is not None):
+        on_var_term = (
+            (float(n_on) / max(0.04, d_rem + f_today)) * (float(overnight_vol_20d_pct) ** 2)
+            if (overnight_vol_20d_pct is not None and n_on > 0)
+            else 0.0
+        )
+        horizon_fair_total_vol_pct = round(math.sqrt(float(har_rv_pct) ** 2 + on_var_term), 4)
+        if atm_iv_pct is not None and horizon_fair_total_vol_pct > 0.0:
+            vrp_ratio_horizon_matched = round(float(atm_iv_pct) / horizon_fair_total_vol_pct, 4)
+
     return {
         "status": status,
         "warmup_ready": warmup_ready,
@@ -315,6 +381,10 @@ def compute_vrp_metrics(
         "vrp_diff_pct": vrp_diff_pct,
         "har_1sigma_pts": har_1sigma_pts,
         "iv_1sigma_pts": iv_1sigma_pts,
+        "overnight_vol_20d_pct": overnight_vol_20d_pct,
+        "horizon_fair_total_vol_pct": horizon_fair_total_vol_pct,
+        "vrp_ratio_horizon_matched": vrp_ratio_horizon_matched,
+        "remaining_overnight_gaps": n_on,
     }
 
 

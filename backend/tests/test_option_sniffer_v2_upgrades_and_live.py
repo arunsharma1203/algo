@@ -1538,6 +1538,576 @@ class TestV2UpgradesAndIsolatedLiveLayer(unittest.TestCase):
         finally:
             store_p6.close()
 
+    def test_26_durable_live_oms_vrp_horizon_provenance_and_open_basis_backfill(self) -> None:
+        from app.analytics.option_sniffer_v2.v2_vrp_and_breach_model import compute_vrp_metrics
+
+        # ── 1. Horizon-matched VRP math (exact 252x trading-year dimensional check) ──
+        prior_hist_fake = {
+            "warmup_ready": True,
+            "prior_days_count": 20,
+            "rv1": 12.0,
+            "rv5": 12.0,
+            "rv20": 12.0,
+            "overnight_rv20_pct": 9.10,
+            "overnight_gaps_count": 20,
+        }
+        # Fair 3-DTE implied vol when intraday HAR=11.69% & overnight=9.10% at 11:45 IST (f=225/375=0.6)
+        import math as _math
+        vrp_out = compute_vrp_metrics(
+            atm_ce_mid=150.0,
+            atm_pe_mid=145.0,
+            atm_strike=25800.0,
+            spot_close=25800.0,
+            ist_hhmm=1145,
+            trading_dte=3,
+            r2_sum_today=0.00012,
+            elapsed_bars_today=150,
+            prior_history=prior_hist_fake,
+        )
+        har_v = float(vrp_out["har_rv_pct"])
+        expected_fair_tot = _math.sqrt(har_v ** 2 + (3.0 / 3.6) * (9.10 ** 2))
+        self.assertAlmostEqual(float(vrp_out["horizon_fair_total_vol_pct"]), expected_fair_tot, places=2)
+        self.assertAlmostEqual(
+            float(vrp_out["vrp_ratio_horizon_matched"]),
+            float(vrp_out["atm_iv_pct"]) / expected_fair_tot,
+            places=3,
+        )
+        self.assertEqual(vrp_out["remaining_overnight_gaps"], 3)
+
+        # ── 2. Monday 2026-11-30 Late-Start Causal 09:15..09:29 Open-Basis Recovery + 8 Dec Roll + Provenance ──
+        t_late_mon = parse_ist_timestamp_ms("2026-11-30T09:48:00+05:30")
+        mon_spot = []
+        mon_fut = []
+        t_open_mon = parse_ist_timestamp_ms("2026-11-30T09:15:00+05:30")
+        for m in range(35):  # Includes 09:49 future candle (>= 09:48 now_ms) that MUST be ignored!
+            ts_str = time.strftime("%Y-%m-%d %H:%M:00", time.localtime((t_open_mon + m * 60_000) / 1000.0))
+            from app.analytics.option_sniffer_v2.v2_config import format_ist_iso
+            ts_iso_m = format_ist_iso(t_open_mon + m * 60_000)
+            s_c = 25800.0 + (0.5 * m)
+            f_c = s_c + (55.0 if m == 0 else 25.0)  # Opening auction outlier + 25.0 median
+            mon_spot.append([ts_iso_m, s_c - 1.0, s_c + 2.0, s_c - 2.0, s_c, 100])
+            mon_fut.append([ts_iso_m, f_c - 1.0, f_c + 2.0, f_c - 2.0, f_c, 500])
+
+        def _mon_fetcher(ikey: str):
+            if ikey == "NSE_INDEX|Nifty 50":
+                return mon_spot
+            if ikey == "NSE_INDEX|India VIX":
+                return [[r[0], 13.5, 13.5, 13.5, 13.5, 0] for r in mon_spot]
+            if ikey == "NSE_FO|NIFTYFUT_DEC":
+                return mon_fut
+            return []
+
+        def _mon_catalog():
+            out = []
+            for exp_d in ("2026-12-01", "2026-12-08"):
+                for k in (25750.0, 25800.0, 25850.0):
+                    for ot in ("CE", "PE"):
+                        out.append({
+                            "instrument_key": f"NSE_FO|MON_{exp_d}_{int(k)}_{ot}",
+                            "trading_symbol": f"NIFTY {int(k)} {ot} {exp_d}",
+                            "underlying_symbol": "NIFTY",
+                            "expiry": exp_d,
+                            "strike_price": k,
+                            "instrument_type": ot,
+                            "lot_size": 65,
+                        })
+            return out
+
+        fut_meta_mon = {
+            "instrument_key": "NSE_FO|NIFTYFUT_DEC",
+            "trading_symbol": "NIFTY FUT 29 DEC 26",
+            "underlying": "NIFTY",
+            "expiry": "2026-12-29",
+        }
+        svc_mon = OptionSnifferV2Service(
+            db_path=self.v2_db,
+            intraday_candle_fetcher_fn=_mon_fetcher,
+            contract_catalog_fn=_mon_catalog,
+            futures_meta_provider_fn=lambda: fut_meta_mon,
+        )
+        try:
+            svc_mon.on_live_feed_events([("INDEX", "NIFTY", {"instrument_key": "NSE_INDEX|Nifty 50", "underlying": "NIFTY", "spot_ltp": 25816.5, "availability_ts_ms": t_late_mon - 10_000, "exchange_ltt_ms": t_late_mon - 10_000, "source_ts_proven": True})])
+            svc_mon.process_queued_events(now_dt=time.localtime(t_late_mon / 1000.0) and __import__("datetime").datetime.fromtimestamp(t_late_mon / 1000.0, tz=__import__("datetime").timezone(__import__("datetime").timedelta(hours=5, minutes=30))))
+            self.assertIsNotNone(svc_mon.unified_engine.open_basis_ref)
+            self.assertAlmostEqual(float(svc_mon.unified_engine.open_basis_ref["basis_pts"]), 25.0, places=2)
+            self.assertEqual(svc_mon.unified_engine.open_basis_ref["sample_count"], 15)
+            self.assertEqual(len(svc_mon.unified_engine.completed_bars), 33)  # 09:15..09:47 completed (< 09:48), 09:49 excluded!
+            ov_mon = svc_mon.get_overview(include_collateral=False)
+            self.assertTrue(ov_mon["session_readiness"]["open_basis_ready"])
+            self.assertEqual(ov_mon["session_readiness"]["book_a_nearest_expiry"], "2026-12-01")
+            self.assertEqual(ov_mon["session_readiness"]["book_a_nearest_cal_dte"], 1)
+            self.assertEqual(ov_mon["session_readiness"]["book_b_target_expiry"], "2026-12-08")
+            self.assertEqual(ov_mon["session_readiness"]["book_b_target_tdte"], 6)
+            self.assertTrue(ov_mon["runtime_provenance"]["strategy_spec_hash"])
+            self.assertTrue(ov_mon["runtime_provenance"]["model_weights_hash"])
+            self.assertEqual(ov_mon["config_hash"], self.cfg_hash)
+
+            # Verify orthogonal provenance columns persisted on osv2_daily_snapshots
+            snaps = svc_mon.store.load_daily_snapshots("FORWARD_PAPER", self.cfg_hash)
+            self.assertTrue(snaps and snaps[0].get("strategy_spec_hash") == ov_mon["runtime_provenance"]["strategy_spec_hash"])
+        finally:
+            svc_mon.stop_v2_only()
+            svc_mon.store.close()
+
+        # ── 3. Durable Live OMS Decoupling, Cheap-Fill Stop, Union WS Pinning, Stagnation, & GTT Timeout ──
+        v2_db_oms = os.path.join(self._td.name, "v2_oms_paper.db")
+        live_db_oms = os.path.join(self._td.name, "v2_oms_live.db")
+        set_v2_test_db_override(v2_db_oms)
+        svc_oms = OptionSnifferV2Service(db_path=v2_db_oms)
+        broker_oms = MockV2BrokerClient(available_margin_inr=250000.0)
+        # Live fills Book B CHEAPER than Paper (`165.0` vs Paper `180.0`)
+        orig_place_oms = broker_oms.place_order
+
+        def _cheap_buy_oms(payload, *, is_emergency=False):
+            p = dict(payload)
+            if str(p.get("transaction_type")).upper() == "BUY" and str(p.get("instrument_token")) == "NSE_FO|OMS_OPT_CE":
+                p["price"] = 165.0
+            return orig_place_oms(p, is_emergency=is_emergency)
+
+        broker_oms.place_order = _cheap_buy_oms  # type: ignore
+        eng_oms = V2LiveExecutionEngine(
+            db_path=live_db_oms,
+            broker_client=broker_oms,
+            initial_pin="2601",
+            log_pin_on_boot=False,
+            order_poll_interval_sec=0.0,
+            async_observer_dispatch=False,
+            attach_paper_listener=False,
+            enforce_wall_clock_guards=False,
+        )
+        try:
+            from app.analytics.option_sniffer_v2_live.v2_live_ledger import now_ist_date
+            today_oms = now_ist_date()
+            eng_oms.attach_to_paper_service(svc_oms)
+            eng_oms.arm_live(pin="2601", human_confirmed=True, selected_books=["V2_BOOK_B_PAID_FLOW", "V2_BOOK_A_INTRADAY_CREDIT"], max_open_packages=2)
+
+            t_bar0 = parse_ist_timestamp_ms(f"{today_oms}T10:20:00+05:30")
+            q_ce_open = {
+                "instrument_key": "NSE_FO|OMS_OPT_CE",
+                "trading_symbol": "NIFTY 25800 CE 08 DEC 26",
+                "expiry": "2026-12-08",
+                "strike": 25800.0,
+                "option_type": "CE",
+                "lot_size": 65,
+                "bid": 179.5,
+                "ask": 180.0,
+                "raw_bid": 179.5,
+                "raw_ask": 180.0,
+                "l1_book_timestamp_ms": t_bar0 + 55_000,
+            }
+            eng_oms.on_paper_lifecycle_event({
+                "event_type": "PACKAGE_OPENED",
+                "run_mode": "FORWARD_PAPER",
+                "signal_id": "sig_oms_b_01",
+                "session_date": today_oms,
+                "bar_ts": f"{today_oms} 10:20:00",
+                "decision_ts_ms": t_bar0 + 60_000,
+                "book_id": "V2_BOOK_B_PAID_FLOW",
+                "structure": "SINGLE_LONG",
+                "runtime_provenance": dict(svc_oms.unified_engine.runtime_provenance),
+                "package_snapshot": {
+                    "signal_id": "sig_oms_b_01",
+                    "session_date": today_oms,
+                    "book_id": "V2_BOOK_B_PAID_FLOW",
+                    "legs_state": {
+                        "hard_stop": 152.30,  # Paper stop based on Rs 180! MUST NOT clamp live Rs 165 fill!
+                        "long_leg": {"instrument_key": "NSE_FO|OMS_OPT_CE", "trading_symbol": "NIFTY 25800 CE 08 DEC 26", "option_type": "CE", "strike": 25800.0, "lot_size": 65, "entry_price": 180.0},
+                    },
+                },
+                "quote_snapshot": q_ce_open,
+            })
+            pkg_b = eng_oms.store.get_package_by_signal("sig_oms_b_01")
+            self.assertEqual(pkg_b["state"], "OPEN")
+            # Initial stop derived from ACTUAL fill (165 - 1800/65 = 137.31 -> ~137.35), NOT Paper's 152.30!
+            self.assertLess(float(pkg_b["legs"]["buy_leg"]["stop_trigger_price"]), 145.0)
+            self.assertAlmostEqual(float(pkg_b["legs"]["buy_leg"]["entry_price"]), 165.0, places=2)
+            self.assertTrue(pkg_b.get("strategy_spec_hash"))
+            self.assertIn("NSE_FO|OMS_OPT_CE", svc_oms.subscription_registry.snapshot_status()["by_package"].get("__V2_EXTERNAL_ACTIVE_PINS__", []))
+
+            # Paper closes early (`PACKAGE_CLOSED`): Live MUST IGNORE and stay OPEN + keep WS pin!
+            cls_res = eng_oms.on_paper_lifecycle_event({
+                "event_type": "PACKAGE_CLOSED",
+                "run_mode": "FORWARD_PAPER",
+                "signal_id": "sig_oms_b_01",
+                "exit_reason": "STAGNATION_TIME_STOP",
+            })
+            self.assertEqual(cls_res["status"], "IGNORED_LIVE_AUTONOMOUS_OMS")
+            pkg_b_still = eng_oms.store.get_package_by_signal("sig_oms_b_01")
+            self.assertEqual(pkg_b_still["state"], "OPEN")
+            self.assertIn("NSE_FO|OMS_OPT_CE", svc_oms.subscription_registry.snapshot_status()["by_package"].get("__V2_EXTERNAL_ACTIVE_PINS__", []))
+
+            # Completed bar (+24% on live entry 165 -> 204.6) + injected GTT modify timeout recovers cleanly!
+            broker_oms.inject_gtt_modify_timeout_applied = True
+            t_bar25 = t_bar0 + 25 * 60_000
+            bar25_ev = {
+                "event_type": "COMPLETED_BAR_SNAPSHOT",
+                "run_mode": "FORWARD_PAPER",
+                "session_date": today_oms,
+                "bar_ts": f"{today_oms} 10:45:00",
+                "decision_ts_ms": t_bar25 + 60_000,
+                "ist_hhmm": 1046,
+                "spot_close": 25900.0,
+                "tpb_vwap": 25850.0,
+                "quotes_by_ikey": {
+                    "NSE_FO|OMS_OPT_CE": {
+                        "instrument_key": "NSE_FO|OMS_OPT_CE",
+                        "bid": 205.0,
+                        "ask": 205.5,
+                        "raw_bid": 205.0,
+                        "raw_ask": 205.5,
+                        "l1_book_timestamp_ms": t_bar25 + 58_000,
+                        "depth_timestamp_ms": t_bar25 + 58_000,
+                        "depth_observed_on_tick": True,
+                        "l1_observed_on_tick": True,
+                        "source_ts_proven": True,
+                        "book_provenance": "OBSERVED_V3_L5",
+                        "depth_levels": [{"bid_p": 205.0, "bid_q": 650, "ask_p": 205.5, "ask_q": 650}],
+                    }
+                },
+            }
+            act25 = eng_oms.on_paper_lifecycle_event(bar25_ev)["actions"]
+            self.assertTrue(any(a["result"].get("status") == "GTT_RATCHET_RECOVERED_AFTER_TIMEOUT" for a in act25))
+            pkg_b_rat = eng_oms.store.get_package_by_signal("sig_oms_b_01")
+            self.assertAlmostEqual(float(pkg_b_rat["legs"]["buy_leg"]["stop_trigger_price"]), 181.50, places=2)  # +10% lock on 165 = 181.50
+
+            # At 46m held (`t_bar0 + 46m`), gain is +12% (> +10%) -> holds; at +9% (< +10%) -> AUTO_CLOSE_ONLY_RATCHET_STOP / STAGNATION
+            t_bar46 = t_bar0 + 46 * 60_000
+            bar46_ev = {
+                "event_type": "COMPLETED_BAR_SNAPSHOT",
+                "run_mode": "FORWARD_PAPER",
+                "session_date": today_oms,
+                "bar_ts": f"{today_oms} 11:06:00",
+                "decision_ts_ms": t_bar46 + 60_000,
+                "ist_hhmm": 1107,
+                "spot_close": 25880.0,
+                "tpb_vwap": 25870.0,
+                "quotes_by_ikey": {
+                    "NSE_FO|OMS_OPT_CE": {
+                        "instrument_key": "NSE_FO|OMS_OPT_CE",
+                        "bid": 180.0,
+                        "ask": 180.5,
+                        "raw_bid": 180.0,
+                        "raw_ask": 180.5,
+                        "l1_book_timestamp_ms": t_bar46 + 58_000,
+                        "depth_timestamp_ms": t_bar46 + 58_000,
+                        "depth_observed_on_tick": True,
+                        "l1_observed_on_tick": True,
+                        "source_ts_proven": True,
+                        "book_provenance": "OBSERVED_V3_L5",
+                        "depth_levels": [{"bid_p": 180.0, "bid_q": 650, "ask_p": 180.5, "ask_q": 650}],
+                    }
+                },
+            }
+            eng_oms.on_paper_lifecycle_event(bar46_ev)
+            pkg_b_end = eng_oms.store.get_package_by_signal("sig_oms_b_01")
+            self.assertEqual(pkg_b_end["state"], "CLOSED")
+            self.assertTrue(str(pkg_b_end["exit_reason"]).startswith("AUTO_"))
+            # Union pin automatically released after Live exit!
+            self.assertNotIn("NSE_FO|OMS_OPT_CE", svc_oms.subscription_registry.snapshot_status()["by_package"].get("__V2_EXTERNAL_ACTIVE_PINS__", []))
+        finally:
+            eng_oms.detach_from_paper_service()
+            svc_oms.stop_v2_only()
+            svc_oms.store.close()
+
+        # ── 4. Book A Intraday Spread: 5s guardian ignores intrabar flicker; 1m completed-bar handles 45% ratchet & 70% target ──
+        live_db_a = os.path.join(self._td.name, "v2_oms_a_live.db")
+        broker_a = MockV2BrokerClient(available_margin_inr=250000.0)
+        eng_a = V2LiveExecutionEngine(
+            db_path=live_db_a,
+            broker_client=broker_a,
+            initial_pin="2602",
+            log_pin_on_boot=False,
+            order_poll_interval_sec=0.0,
+            async_observer_dispatch=False,
+            attach_paper_listener=False,
+            enforce_wall_clock_guards=False,
+        )
+        eng_a.arm_live(pin="2602", human_confirmed=True, selected_books=["V2_BOOK_A_INTRADAY_CREDIT"], max_open_packages=2)
+        t_a0 = parse_ist_timestamp_ms(f"{today_oms}T12:00:00+05:30")
+        sig_a = _sample_spread_signal("sig_oms_a_01", buy_qty=65)
+        sig_a["session_date"] = today_oms
+        sig_a["bar_ts"] = f"{today_oms} 12:00:00"
+        sig_a["decision_ts_ms"] = t_a0 + 60_000
+        sig_a["book_id"] = "V2_BOOK_A_INTRADAY_CREDIT"
+        sig_a["buy_leg"]["limit_price"] = 45.0
+        sig_a["short_leg"]["limit_price"] = 105.0  # Live credit = 60.0 pts
+        r_a = eng_a.submit_entry_signal(sig_a)
+        self.assertTrue(r_a["ok"])
+
+        # 5s guardian before 15:15 MUST NOT exit Book A even on mock quotes
+        g_pre = eng_a.evaluate_independent_live_exits(now_ms=t_a0 + 60_000)
+        self.assertEqual(g_pre, [])
+
+        # Bar +10m: spread decays from 60pt to 30pt (50% decay >= 45% -> breakeven ratchet 60.0 locked)
+        t_a10 = t_a0 + 10 * 60_000
+        eng_a.evaluate_live_completed_bar({
+            "session_date": today_oms,
+            "bar_ts": f"{today_oms} 12:10:00",
+            "decision_ts_ms": t_a10 + 60_000,
+            "ist_hhmm": 1211,
+            "spot_close": 25800.0,
+            "tpb_vwap": 25780.0,
+            "quotes_by_ikey": {
+                "NSE_FO|BUY_WING_1": {"instrument_key": "NSE_FO|BUY_WING_1", "bid": 40.0, "ask": 40.5, "raw_bid": 40.0, "raw_ask": 40.5, "l1_book_timestamp_ms": t_a10 + 58_000, "depth_timestamp_ms": t_a10 + 58_000, "depth_observed_on_tick": True, "l1_observed_on_tick": True, "source_ts_proven": True, "book_provenance": "OBSERVED_V3_L5", "depth_levels": [{"bid_p": 40.0, "bid_q": 650, "ask_p": 40.5, "ask_q": 650}]},
+                "NSE_FO|SHORT_LEG_1": {"instrument_key": "NSE_FO|SHORT_LEG_1", "bid": 69.5, "ask": 70.0, "raw_bid": 69.5, "raw_ask": 70.0, "l1_book_timestamp_ms": t_a10 + 58_000, "depth_timestamp_ms": t_a10 + 58_000, "depth_observed_on_tick": True, "l1_observed_on_tick": True, "source_ts_proven": True, "book_provenance": "OBSERVED_V3_L5", "depth_levels": [{"bid_p": 69.5, "bid_q": 650, "ask_p": 70.0, "ask_q": 650}]},
+            },
+        })
+        pkg_a_mid = eng_a.store.get_package_by_signal("sig_oms_a_01")
+        self.assertEqual(pkg_a_mid["state"], "OPEN")
+        self.assertAlmostEqual(float(pkg_a_mid["legs"]["ratchet_max_debit_pts"]), 60.0, places=2)
+
+        # Bar +20m: debit = 17.0 <= 60 * 0.30 (18.0) -> AUTO_CREDIT_DECAY_TARGET_70PCT!
+        t_a20 = t_a0 + 20 * 60_000
+        eng_a.evaluate_live_completed_bar({
+            "session_date": today_oms,
+            "bar_ts": f"{today_oms} 12:20:00",
+            "decision_ts_ms": t_a20 + 60_000,
+            "ist_hhmm": 1221,
+            "spot_close": 25800.0,
+            "tpb_vwap": 25780.0,
+            "quotes_by_ikey": {
+                "NSE_FO|BUY_WING_1": {"instrument_key": "NSE_FO|BUY_WING_1", "bid": 35.0, "ask": 35.5, "raw_bid": 35.0, "raw_ask": 35.5, "l1_book_timestamp_ms": t_a20 + 58_000, "depth_timestamp_ms": t_a20 + 58_000, "depth_observed_on_tick": True, "l1_observed_on_tick": True, "source_ts_proven": True, "book_provenance": "OBSERVED_V3_L5", "depth_levels": [{"bid_p": 35.0, "bid_q": 650, "ask_p": 35.5, "ask_q": 650}]},
+                "NSE_FO|SHORT_LEG_1": {"instrument_key": "NSE_FO|SHORT_LEG_1", "bid": 51.5, "ask": 52.0, "raw_bid": 51.5, "raw_ask": 52.0, "l1_book_timestamp_ms": t_a20 + 58_000, "depth_timestamp_ms": t_a20 + 58_000, "depth_observed_on_tick": True, "l1_observed_on_tick": True, "source_ts_proven": True, "book_provenance": "OBSERVED_V3_L5", "depth_levels": [{"bid_p": 51.5, "bid_q": 650, "ask_p": 52.0, "ask_q": 650}]},
+            },
+        })
+        pkg_a_end = eng_a.store.get_package_by_signal("sig_oms_a_01")
+        self.assertEqual(pkg_a_end["state"], "CLOSED")
+        self.assertEqual(pkg_a_end["exit_reason"], "AUTO_CREDIT_DECAY_TARGET_70PCT")
+
+    def test_27_specialist_audit_hardening_lock_order_held_mins_front_fut_and_overnight_roll(self) -> None:
+        import sqlite3
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+        from app.analytics.option_sniffer_v2.v2_config import IST_TZ, format_ist_iso
+        from app.analytics.option_sniffer_v2.v2_vrp_and_breach_model import (
+            compute_vrp_metrics,
+            load_prior_nifty_daily_history_readonly,
+        )
+        from app.analytics.option_sniffer_v2_live.v2_live_ledger import now_ist_date
+        from tests.golden.test_option_sniffer_v2_isolation_and_parity import _make_isolated_stream_manager
+
+        today_oms = now_ist_date()
+        # ── 1. Book B exact held_mins parity (44 holds, 45 stagnation), entry-bar guard, & duplicate guard ──
+        live_db_p = os.path.join(self._td.name, "v2_live_held_parity.db")
+        broker_p = MockV2BrokerClient(available_margin_inr=250000.0)
+        eng_p = V2LiveExecutionEngine(
+            db_path=live_db_p,
+            broker_client=broker_p,
+            initial_pin="2701",
+            log_pin_on_boot=False,
+            order_poll_interval_sec=0.0,
+            async_observer_dispatch=False,
+            attach_paper_listener=False,
+            enforce_wall_clock_guards=False,
+        )
+        eng_p.arm_live(pin="2701", human_confirmed=True, selected_books=["V2_BOOK_B_PAID_FLOW"], max_open_packages=2)
+        t_open0 = parse_ist_timestamp_ms(f"{today_oms}T10:20:00+05:30")
+        sig_p = _sample_single_signal("sig_held_parity_01", ts_date=today_oms)
+        sig_p["bar_ts"] = f"{today_oms} 10:20:00"
+        sig_p["decision_ts_ms"] = t_open0 + 60_000
+        sig_p["buy_leg"]["limit_price"] = 180.0
+        sig_p["buy_leg"]["stop_trigger_price"] = None
+        sig_p["buy_leg"]["derive_stop_from_actual_fill"] = True
+        r_p = eng_p.submit_entry_signal(sig_p)
+        self.assertTrue(r_p["ok"])
+
+        def _mk_opt_bar_ev(offset_m: int, bid_px: float, spot_px: float, vwap_px: float):
+            t_b = t_open0 + offset_m * 60_000
+            dt_b = datetime.fromtimestamp(t_b / 1000.0, tz=IST_TZ)
+            return {
+                "event_type": "COMPLETED_BAR_SNAPSHOT",
+                "run_mode": "FORWARD_PAPER",
+                "session_date": today_oms,
+                "bar_ts": dt_b.strftime("%Y-%m-%d %H:%M:%S"),
+                "bar_open_ms": t_b,
+                "decision_ts_ms": t_b + 60_000,
+                "ist_hhmm": (dt_b + timedelta(minutes=1)).hour * 100 + (dt_b + timedelta(minutes=1)).minute,
+                "spot_close": spot_px,
+                "tpb_vwap": vwap_px,
+                "quotes_by_ikey": {
+                    "NSE_FO|47836": {
+                        "instrument_key": "NSE_FO|47836",
+                        "bid": bid_px,
+                        "ask": bid_px + 0.5,
+                        "raw_bid": bid_px,
+                        "raw_ask": bid_px + 0.5,
+                        "l1_book_timestamp_ms": t_b + 58_000,
+                        "depth_timestamp_ms": t_b + 58_000,
+                        "depth_observed_on_tick": True,
+                        "l1_observed_on_tick": True,
+                        "source_ts_proven": True,
+                        "book_provenance": "OBSERVED_V3_L5",
+                        "depth_levels": [{"bid_p": bid_px, "bid_q": 650, "ask_p": bid_px + 0.5, "ask_q": 650}],
+                    }
+                },
+            }
+
+        # Causal guard: entry bar itself (offset 0) even with hostile spot/VWAP MUST NOT exit or advance!
+        self.assertEqual(eng_p.evaluate_live_completed_bar(_mk_opt_bar_ev(0, 181.0, 25700.0, 25800.0)), [])
+        self.assertEqual(eng_p.store.get_package_by_signal("sig_held_parity_01")["state"], "OPEN")
+
+        # 44 closed bars -> held_mins == 44 (< 45) -> MUST hold OPEN!
+        self.assertEqual(eng_p.evaluate_live_completed_bar(_mk_opt_bar_ev(44, 181.0, 25800.0, 25800.0)), [])
+        self.assertEqual(eng_p.store.get_package_by_signal("sig_held_parity_01")["state"], "OPEN")
+        # Duplicate replay of bar 44 -> idempotency guard returns [] cleanly
+        self.assertEqual(eng_p.evaluate_live_completed_bar(_mk_opt_bar_ev(44, 181.0, 25800.0, 25800.0)), [])
+
+        # 45 closed bars -> held_mins == 45 (>= 45, gain +0.5% < 10%) -> AUTO_STAGNATION_TIME_STOP!
+        act_45 = eng_p.evaluate_live_completed_bar(_mk_opt_bar_ev(45, 181.0, 25800.0, 25800.0))
+        self.assertEqual(len(act_45), 1)
+        self.assertEqual(act_45[0]["trigger"], "AUTO_STAGNATION_TIME_STOP")
+        self.assertEqual(eng_p.store.get_package_by_signal("sig_held_parity_01")["state"], "CLOSED")
+
+        # ── 2. Daily-loss auto-flatten attached to V2 service (zero AB-BA lock inversion + post-lock unpin) ──
+        v2_db_dl = os.path.join(self._td.name, "v2_dl_paper.db")
+        live_db_dl = os.path.join(self._td.name, "v2_dl_live.db")
+        set_v2_test_db_override(v2_db_dl)
+        svc_dl = OptionSnifferV2Service(db_path=v2_db_dl)
+        broker_dl = MockV2BrokerClient(available_margin_inr=250000.0)
+        eng_dl = V2LiveExecutionEngine(
+            db_path=live_db_dl,
+            broker_client=broker_dl,
+            initial_pin="2702",
+            log_pin_on_boot=False,
+            order_poll_interval_sec=0.0,
+            async_observer_dispatch=False,
+            attach_paper_listener=False,
+            enforce_wall_clock_guards=False,
+        )
+        try:
+            eng_dl.attach_to_paper_service(svc_dl)
+            eng_dl.arm_live(pin="2702", human_confirmed=True, selected_books=["V2_BOOK_B_PAID_FLOW"], max_daily_loss_inr=2500.0)
+            r_dl = eng_dl.submit_entry_signal(_sample_single_signal("sig_dl_01", ts_date=today_oms))
+            self.assertTrue(r_dl["ok"])
+            self.assertIn("NSE_FO|47836", svc_dl.subscription_registry.snapshot_status()["by_package"].get("__V2_EXTERNAL_ACTIVE_PINS__", []))
+            broker_dl._positions["NSE_FO|47836"]["last_price"] = 90.0  # -90 * 65 = -5850 <= -2500 limit
+            dl_actions = eng_dl.evaluate_independent_live_exits(now_ms=t_open0 + 120_000)
+            self.assertTrue(any(a.get("trigger") == "DAILY_LOSS_LIMIT" and a["result"]["flattened_package_ids"] for a in dl_actions))
+            self.assertEqual(eng_dl.store.get_package_by_signal("sig_dl_01")["state"], "CLOSED")
+            self.assertNotIn("NSE_FO|47836", svc_dl.subscription_registry.snapshot_status()["by_package"].get("__V2_EXTERNAL_ACTIVE_PINS__", []))
+        finally:
+            eng_dl.detach_from_paper_service()
+            svc_dl.stop_v2_only()
+            svc_dl.store.close()
+
+        # ── 3. Explicit "front" futures slot + restart union-pin sync + outside-window session_readiness ──
+        v2_db_rst = os.path.join(self._td.name, "v2_rst_paper.db")
+        live_db_rst = os.path.join(self._td.name, "v2_rst_live.db")
+        set_v2_test_db_override(v2_db_rst)
+        mgr_rst = _make_isolated_stream_manager()
+
+        def _rst_catalog():
+            return [
+                {"instrument_key": "NSE_FO|RST_C1", "trading_symbol": "NIFTY 25800 CE 01 DEC 26", "underlying_symbol": "NIFTY", "expiry": "2026-12-01", "strike_price": 25800.0, "instrument_type": "CE", "lot_size": 65},
+                {"instrument_key": "NSE_FO|RST_C8", "trading_symbol": "NIFTY 25800 CE 08 DEC 26", "underlying_symbol": "NIFTY", "expiry": "2026-12-08", "strike_price": 25800.0, "instrument_type": "CE", "lot_size": 65},
+            ]
+
+        svc_rst = OptionSnifferV2Service(db_path=v2_db_rst, contract_catalog_fn=_rst_catalog)
+        eng_rst = V2LiveExecutionEngine(
+            db_path=live_db_rst,
+            broker_client=MockV2BrokerClient(available_margin_inr=250000.0),
+            initial_pin="2703",
+            log_pin_on_boot=False,
+            order_poll_interval_sec=0.0,
+            async_observer_dispatch=False,
+            attach_paper_listener=False,
+            enforce_wall_clock_guards=False,
+        )
+        try:
+            eng_rst.arm_live(pin="2703", human_confirmed=True, selected_books=["V2_BOOK_B_PAID_FLOW"])
+            r_rst = eng_rst.submit_entry_signal(_sample_single_signal("sig_rst_01", ts_date=today_oms))
+            self.assertTrue(r_rst["ok"])
+            eng_rst.attach_to_paper_service(svc_rst)
+            import types
+            fake_ocd_mod = types.ModuleType("app.analytics.option_sniffer.option_contract_discovery")
+            fake_ocd_mod.OptionContractDiscovery = types.SimpleNamespace(  # type: ignore
+                discover_front_futures=lambda allow_network=False: {
+                    "NIFTY": {
+                        "next": {"instrument_key": "NSE_FO|NEXT_FUT_BAD", "trading_symbol": "NIFTY FUT 26 JAN 27", "expiry": "2027-01-26"},
+                        "front": {"instrument_key": "NSE_FO|FRONT_FUT_OK", "trading_symbol": "NIFTY FUT 29 DEC 26", "expiry": "2026-12-29"},
+                    }
+                }
+            )
+            # Simulate reversed {"next": ..., "front": ...} dict order from discover_front_futures
+            with patch.dict(sys.modules, {"app.analytics.option_sniffer.option_contract_discovery": fake_ocd_mod}):
+                fut_meta_picked = svc_rst._resolve_active_nifty_futures_meta_locked()
+            self.assertEqual((fut_meta_picked or {}).get("instrument_key"), "NSE_FO|FRONT_FUT_OK")
+
+            svc_rst.start_parallel_collector(stream_manager=mgr_rst, run_archive_warmup=False, spawn_worker=False)
+            self.assertIn("NSE_FO|47836", svc_rst.subscription_registry.snapshot_status()["by_package"].get("__V2_EXTERNAL_ACTIVE_PINS__", []))
+
+            # Process afternoon tick at 14:15 IST (outside 09:15..13:20) -> catalog expiries still populate session_readiness!
+            t_aft = parse_ist_timestamp_ms("2026-11-30T14:15:10+05:30")
+            svc_rst.on_live_feed_events([("INDEX", "NIFTY", {"instrument_key": "NSE_INDEX|Nifty 50", "underlying": "NIFTY", "spot_ltp": 25820.0, "availability_ts_ms": t_aft - 500, "exchange_ltt_ms": t_aft - 500, "source_ts_proven": True})])
+            svc_rst.process_queued_events(now_dt=datetime.fromtimestamp(t_aft / 1000.0, tz=IST_TZ))
+            ov_aft = svc_rst.get_overview(include_collateral=False)
+            self.assertEqual(ov_aft["session_readiness"]["book_a_nearest_expiry"], "2026-12-01")
+            self.assertEqual(ov_aft["session_readiness"]["book_b_target_expiry"], "2026-12-08")
+        finally:
+            eng_rst.detach_from_paper_service()
+            svc_rst.stop_v2_only()
+            svc_rst.store.close()
+
+        # ── 4. Forward spot_open rolling overnight_rv20_pct, Muhurat skip, & >5-session staleness fail-closed ──
+        mdb_p = os.path.join(self._td.name, "mock_market_on.db")
+        v2_on_db = os.path.join(self._td.name, "v2_on_ledger.db")
+        set_v2_test_db_override(v2_on_db)
+        store_on = V2LedgerStore(db_path=v2_on_db, auto_create=True)
+        conn_m = sqlite3.connect(mdb_p)
+        try:
+            conn_m.execute(
+                "CREATE TABLE continuous_index_ohlcv (ticker TEXT, timestamp TEXT, open REAL, high REAL, low REAL, close REAL);"
+            )
+            hist_dates = [
+                ("2026-11-02", 130, 25000.0, 25050.0),
+                ("2026-11-03", 130, 25150.0, 25200.0),
+                ("2026-11-04", 130, 25300.0, 25350.0),
+                ("2026-11-05", 130, 25450.0, 25500.0),
+                ("2026-11-06", 130, 25600.0, 25650.0),
+                ("2026-11-08", 50, 25700.0, 25720.0),  # Real Sunday Muhurat <120-bar session (must skip 06->09!)
+                ("2026-11-09", 130, 25800.0, 25850.0),
+                ("2026-11-11", 130, 25950.0, 26000.0),  # 2026-11-10 is NSE holiday -> 09->11 is 1 valid session gap
+            ]
+            for dt_s, n_bars, op0, cl_end in hist_dates:
+                d_cur = datetime.strptime(dt_s, "%Y-%m-%d").replace(hour=9, minute=15, tzinfo=IST_TZ)
+                for m in range(n_bars):
+                    ts_m = (d_cur + timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M:%S")
+                    px = op0 + ((cl_end - op0) * m / max(1, n_bars - 1))
+                    conn_m.execute("INSERT INTO continuous_index_ohlcv VALUES (?, ?, ?, ?, ?, ?)", ("NIFTY", ts_m, px, px + 1.0, px - 1.0, px))
+            conn_m.commit()
+            conn_m.close()
+
+            # Forward summaries on 2026-11-12 & 2026-11-13 WITH spot_open (4 + 1 + 2 = 7 valid gaps; 06->09 skipped due to 08 Muhurat!)
+            store_on.upsert_session_summary(session_date="2026-11-12", rv_ann_pct=12.0, spot_open=26100.0, spot_close=26150.0, vix_close=13.5, bars_count=375, updated_ts_ms=1)
+            store_on.upsert_session_summary(session_date="2026-11-13", rv_ann_pct=12.5, spot_open=26260.0, spot_close=26300.0, vix_close=13.5, bars_count=375, updated_ts_ms=2)
+            h_ok = load_prior_nifty_daily_history_readonly(store_on, "2026-11-16", market_db_path=mdb_p)
+            self.assertEqual(h_ok["overnight_gaps_count"], 7)
+            self.assertIsNotNone(h_ok["overnight_rv20_pct"])
+
+            # Add 12 forward sessions WITHOUT spot_open (total = 9 + 12 = 21 >= 20 -> warmup_ready=True, but >5 sessions stale -> fails closed!)
+            for f_dt in ("2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-23", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"):
+                store_on.upsert_session_summary(session_date=f_dt, rv_ann_pct=11.0, spot_open=None, spot_close=26300.0, vix_close=13.0, bars_count=375, updated_ts_ms=3)
+            h_stale = load_prior_nifty_daily_history_readonly(store_on, "2026-12-03", market_db_path=mdb_p)
+            self.assertTrue(h_stale["warmup_ready"])
+            self.assertIsNone(h_stale["overnight_rv20_pct"])
+            self.assertEqual(h_stale["overnight_gaps_count"], 0)
+            vrp_stale = compute_vrp_metrics(
+                atm_ce_mid=150.0,
+                atm_pe_mid=145.0,
+                atm_strike=26300.0,
+                spot_close=26300.0,
+                ist_hhmm=1145,
+                trading_dte=3,
+                r2_sum_today=0.00012,
+                elapsed_bars_today=150,
+                prior_history=h_stale,
+            )
+            self.assertIsNotNone(vrp_stale["vrp_ratio"])
+            self.assertIsNone(vrp_stale["horizon_fair_total_vol_pct"])
+            self.assertIsNone(vrp_stale["vrp_ratio_horizon_matched"])
+        finally:
+            store_on.close()
+
 
 if __name__ == "__main__":
     unittest.main()

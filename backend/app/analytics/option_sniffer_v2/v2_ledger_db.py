@@ -407,6 +407,7 @@ def init_v2_tables(db_path: Optional[str] = None) -> str:
                 CREATE TABLE IF NOT EXISTS osv2_session_summaries (
                     session_date TEXT PRIMARY KEY,
                     rv_ann_pct REAL,
+                    spot_open REAL,
                     spot_close REAL,
                     vix_close REAL,
                     bars_count INTEGER NOT NULL DEFAULT 0,
@@ -449,6 +450,11 @@ def init_v2_tables(db_path: Optional[str] = None) -> str:
             _ensure_column(conn, "osv2_equity_curve", "stress_marked_equity_inr", "REAL")
             _ensure_column(conn, "osv2_equity_curve", "stress_drawdown_inr", "REAL")
             _ensure_column(conn, "osv2_equity_curve", "unpriced_open_count", "INTEGER DEFAULT 0")
+            for tbl_p in ("osv2_packages", "osv2_opportunities", "osv2_daily_snapshots"):
+                _ensure_column(conn, tbl_p, "strategy_spec_hash", "TEXT")
+                _ensure_column(conn, tbl_p, "model_weights_hash", "TEXT")
+                _ensure_column(conn, tbl_p, "operator_envelope_json", "TEXT")
+            _ensure_column(conn, "osv2_session_summaries", "spot_open", "REAL")
             return target
         finally:
             conn.close()
@@ -616,8 +622,9 @@ class V2LedgerStore:
                             session_date, bar_ts, decision_ts_ms, book_id,
                             candidate_variant, direction, decision_status, primary_reject_reason,
                             failed_gates_json, gate_inputs_json, contract_identity_json,
-                            quote_timestamps_json, execution_availability, is_breakout_bar
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            quote_timestamps_json, execution_availability, is_breakout_bar,
+                            strategy_spec_hash, model_weights_hash, operator_envelope_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                         """,
                         (
                             row["opportunity_id"],
@@ -638,6 +645,9 @@ class V2LedgerStore:
                             json.dumps(row.get("quote_timestamps"), sort_keys=True) if row.get("quote_timestamps") is not None else None,
                             str(row.get("execution_availability") or "NOT_EVALUATED"),
                             int(bool(row.get("is_breakout_bar", False))),
+                            row.get("strategy_spec_hash"),
+                            row.get("model_weights_hash"),
+                            row.get("operator_envelope_json"),
                         ),
                     )
                     conn.execute("COMMIT;")
@@ -878,10 +888,11 @@ class V2LedgerStore:
                                 is_unpriced_exposure, unpriced_reason, unpriced_since_ts_ms,
                                 last_mark_net_pnl_inr, last_mark_ts_ms,
                                 last_reliable_mark_net_inr, last_reliable_mark_ts_ms,
-                                events_timeline_json, transition_seq
+                                events_timeline_json, transition_seq,
+                                strategy_spec_hash, model_weights_hash, operator_envelope_json
                             ) VALUES (
                                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                             )
                             ON CONFLICT(package_id) DO UPDATE SET
                                 state=excluded.state,
@@ -914,7 +925,10 @@ class V2LedgerStore:
                                 last_reliable_mark_net_inr=excluded.last_reliable_mark_net_inr,
                                 last_reliable_mark_ts_ms=excluded.last_reliable_mark_ts_ms,
                                 events_timeline_json=excluded.events_timeline_json,
-                                transition_seq=excluded.transition_seq;
+                                transition_seq=excluded.transition_seq,
+                                strategy_spec_hash=COALESCE(excluded.strategy_spec_hash, osv2_packages.strategy_spec_hash),
+                                model_weights_hash=COALESCE(excluded.model_weights_hash, osv2_packages.model_weights_hash),
+                                operator_envelope_json=COALESCE(excluded.operator_envelope_json, osv2_packages.operator_envelope_json);
                             """,
                             (
                                 p["package_id"],
@@ -960,6 +974,9 @@ class V2LedgerStore:
                                 p.get("last_reliable_mark_ts_ms"),
                                 json.dumps(p.get("events_timeline") or [], sort_keys=True),
                                 int(p.get("transition_seq") or 0),
+                                p.get("strategy_spec_hash"),
+                                p.get("model_weights_hash"),
+                                p.get("operator_envelope_json"),
                             ),
                         )
 
@@ -1077,8 +1094,9 @@ class V2LedgerStore:
                             max_mtm_dd_pct_start, max_mtm_dd_pct_peak, gap_count, overflow_count,
                             observed_max_mtm_dd_inr, stress_max_mtm_dd_inr,
                             observed_intraday_min_equity_inr, stress_intraday_min_equity_inr,
-                            open_basis_fail_summary_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            open_basis_fail_summary_json,
+                            strategy_spec_hash, model_weights_hash, operator_envelope_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                         """,
                         (
                             row["run_mode"],
@@ -1105,6 +1123,9 @@ class V2LedgerStore:
                             float(row["observed_intraday_min_equity_inr"]) if row.get("observed_intraday_min_equity_inr") is not None else None,
                             float(row["stress_intraday_min_equity_inr"]) if row.get("stress_intraday_min_equity_inr") is not None else None,
                             json.dumps(row["open_basis_fail_summary"], sort_keys=True) if row.get("open_basis_fail_summary") is not None else None,
+                            row.get("strategy_spec_hash"),
+                            row.get("model_weights_hash"),
+                            row.get("operator_envelope_json"),
                         ),
                     )
                     conn.execute("COMMIT;")
@@ -1557,12 +1578,36 @@ class V2LedgerStore:
             ).fetchone()
             if tbl is None:
                 return []
+            cols = {
+                str(c[1])
+                for c in conn.execute("PRAGMA table_info(osv2_session_summaries);").fetchall()
+            }
+            has_bars_tbl = (
+                conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='osv2_completed_bars_1m';"
+                ).fetchone()
+                is not None
+            )
+            bar_open_subq = (
+                "(SELECT b.spot_o FROM osv2_completed_bars_1m b "
+                "WHERE b.session_date = s.session_date AND substr(b.bar_open_ts, 12, 5) = '09:15' "
+                "ORDER BY b.bar_open_ts ASC LIMIT 1)"
+            )
+            if "spot_open" in cols and has_bars_tbl:
+                spot_open_expr = f"COALESCE(s.spot_open, {bar_open_subq}) AS spot_open"
+            elif "spot_open" in cols:
+                spot_open_expr = "s.spot_open AS spot_open"
+            elif has_bars_tbl:
+                spot_open_expr = f"{bar_open_subq} AS spot_open"
+            else:
+                spot_open_expr = "NULL AS spot_open"
             rows = conn.execute(
-                """
-                SELECT session_date, rv_ann_pct, spot_close, vix_close, bars_count, updated_ts_ms
-                FROM osv2_session_summaries
-                WHERE session_date < ?
-                ORDER BY session_date ASC;
+                f"""
+                SELECT s.session_date, s.rv_ann_pct, {spot_open_expr},
+                       s.spot_close, s.vix_close, s.bars_count, s.updated_ts_ms
+                FROM osv2_session_summaries s
+                WHERE s.session_date < ?
+                ORDER BY s.session_date ASC;
                 """,
                 (str(before_session_date),),
             ).fetchall()
@@ -1579,16 +1624,18 @@ class V2LedgerStore:
         vix_close: Optional[float],
         bars_count: int,
         updated_ts_ms: int,
+        spot_open: Optional[float] = None,
     ) -> None:
         with self._write_lock:
             with self._write_conn() as conn:
                 conn.execute(
                     """
                     INSERT INTO osv2_session_summaries (
-                        session_date, rv_ann_pct, spot_close, vix_close, bars_count, updated_ts_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        session_date, rv_ann_pct, spot_open, spot_close, vix_close, bars_count, updated_ts_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_date) DO UPDATE SET
                         rv_ann_pct = COALESCE(excluded.rv_ann_pct, osv2_session_summaries.rv_ann_pct),
+                        spot_open = COALESCE(osv2_session_summaries.spot_open, excluded.spot_open),
                         spot_close = COALESCE(excluded.spot_close, osv2_session_summaries.spot_close),
                         vix_close = COALESCE(excluded.vix_close, osv2_session_summaries.vix_close),
                         bars_count = MAX(osv2_session_summaries.bars_count, excluded.bars_count),
@@ -1597,6 +1644,7 @@ class V2LedgerStore:
                     (
                         str(session_date)[:10],
                         float(rv_ann_pct) if rv_ann_pct is not None else None,
+                        float(spot_open) if spot_open is not None else None,
                         float(spot_close) if spot_close is not None else None,
                         float(vix_close) if vix_close is not None else None,
                         int(bars_count),

@@ -212,6 +212,7 @@ class V2PaperSimulator:
         self.extra_adverse_slippage_ticks = max(0, int(extra_adverse_slippage_ticks))
         self.lots_per_book: int = 1
         self.enable_v2_4_dual_book: bool = False
+        self.runtime_provenance: Dict[str, Any] = {}
 
         env = config["account_envelope"]
         self.starting_capital_inr = float(env["starting_capital_inr"])
@@ -497,6 +498,10 @@ class V2PaperSimulator:
                 self.enable_v2_4_dual_book = bool(enable_v2_4_dual_book)
             return self.lots_per_book
 
+    def set_runtime_provenance(self, provenance: Optional[Dict[str, Any]]) -> None:
+        with self._lock:
+            self.runtime_provenance = dict(provenance or {})
+
     def effective_max_capital_reserved_inr(self, lot_count: Optional[int] = None) -> float:
         base_cap = float(self.config["account_envelope"]["max_capital_reserved_inr"])
         eff_lots = max(1, int(lot_count if lot_count is not None else self.lots_per_book))
@@ -750,6 +755,9 @@ class V2PaperSimulator:
                     }
                 ],
                 "transition_seq": 1,
+                "strategy_spec_hash": self.runtime_provenance.get("strategy_spec_hash"),
+                "model_weights_hash": self.runtime_provenance.get("model_weights_hash"),
+                "operator_envelope_json": self.runtime_provenance.get("operator_envelope_json"),
             }
             ledger_entry = {
                 "entry_id": make_stable_id("osv2_le", pkg_id, 1, "OPEN_RESERVE"),
@@ -973,6 +981,9 @@ class V2PaperSimulator:
                     }
                 ],
                 "transition_seq": 1,
+                "strategy_spec_hash": self.runtime_provenance.get("strategy_spec_hash"),
+                "model_weights_hash": self.runtime_provenance.get("model_weights_hash"),
+                "operator_envelope_json": self.runtime_provenance.get("operator_envelope_json"),
             }
             ledger_entry = {
                 "entry_id": make_stable_id("osv2_le", pkg_id, 1, "LEG1_HEDGE_OPEN"),

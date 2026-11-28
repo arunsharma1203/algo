@@ -94,6 +94,79 @@ def compute_v2_config_hash(cfg: Dict[str, Any]) -> str:
     return hashlib.sha256(canonicalize_v2_config(cfg).encode("utf-8")).hexdigest()
 
 
+DEFAULT_V2_WEIGHTS_PATH = os.path.join(_V2_DIR, "v2_har_breach_weights_v1.json")
+
+
+def compute_v2_weights_sha256(path: Optional[str] = None) -> str:
+    """Returns SHA-256 hex digest of the frozen V2 model weights file."""
+    target = path or DEFAULT_V2_WEIGHTS_PATH
+    with open(target, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def compute_v2_runtime_provenance(
+    *,
+    cfg: Dict[str, Any],
+    base_config_hash: str,
+    enable_v2_4_dual_book: bool = False,
+    enable_book_a_opt_in: bool = False,
+    book_b_params: Optional[Dict[str, Any]] = None,
+    book_a_intraday_spec: Optional[Dict[str, Any]] = None,
+    paper_execution_mode: str = "AUTO",
+    lots_per_book: int = 1,
+    live_book_scope: Optional[str] = None,
+    weights_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Computes orthogonal versioned provenance without mutating frozen base `config_hash`:
+      1. `strategy_spec_hash`: active Book A / Book B rules, exits, and VRP gates (independent of lot sizing).
+      2. `model_weights_hash`: SHA-256 of frozen `v2_har_breach_weights_v1.json`.
+      3. `operator_envelope`: mutable routing/lot/scope controls frozen at decision or entry time.
+    """
+    bp = dict(book_b_params or {})
+    cfg_b = dict((cfg.get("books") or {}).get("V2_BOOK_B_PAID_FLOW") or {})
+    spec_payload = {
+        "base_preregistration_hash": str(base_config_hash),
+        "spec_era": "V2_4_DUAL_BOOK_OMS" if enable_v2_4_dual_book else "V2_2_FROZEN",
+        "enable_v2_4_dual_book": bool(enable_v2_4_dual_book),
+        "enable_book_a_opt_in": bool(enable_book_a_opt_in),
+        "book_b_active_rules": {
+            "variant_code": bp.get("variant_code") or "V2_FROZEN_COMBINED",
+            "enforce_vrp_gate": bool(enable_v2_4_dual_book and bp.get("enforce_vrp_gate", True)),
+            "max_vrp_ratio": float(bp.get("max_vrp_ratio", 1.15)),
+            "stagnation_mins": int(
+                bp["stagnation_mins_override"]
+                if bp.get("stagnation_mins_override") is not None
+                else (45 if enable_v2_4_dual_book else cfg_b.get("stagnation_mins", 35))
+            ),
+            "stagnation_min_gain_pct": float(
+                bp["stagnation_min_gain_override"]
+                if bp.get("stagnation_min_gain_override") is not None
+                else (10.0 if enable_v2_4_dual_book else cfg_b.get("stagnation_min_gain_pct", 4.0))
+            ),
+            "use_basis_delta": bool(bp.get("use_basis_delta", True)),
+            "use_weekly_syn_basis": bool(bp.get("use_weekly_syn_basis", False)),
+            "allow_otm_fallback": bp.get("allow_otm_fallback"),
+        },
+        "book_a_intraday_spec": dict(book_a_intraday_spec) if (enable_v2_4_dual_book and book_a_intraday_spec) else None,
+    }
+    strategy_spec_hash = compute_v2_config_hash(spec_payload)
+    model_weights_hash = compute_v2_weights_sha256(weights_path)
+    op_env: Dict[str, Any] = {
+        "paper_execution_mode": str(paper_execution_mode or "AUTO").upper().strip(),
+        "lots_per_book": max(1, min(5, int(lots_per_book or 1))),
+    }
+    if live_book_scope:
+        op_env["live_book_scope"] = str(live_book_scope).upper().strip()
+    return {
+        "base_preregistration_hash": str(base_config_hash),
+        "strategy_spec_hash": strategy_spec_hash,
+        "model_weights_hash": model_weights_hash,
+        "operator_envelope": op_env,
+        "operator_envelope_json": json.dumps(op_env, sort_keys=True, separators=(",", ":"), ensure_ascii=True),
+    }
+
+
 def validate_v2_paper_invariants(cfg: Dict[str, Any]) -> None:
     """Fail-closed guard ensuring no configuration flag can ever make V2 live-capable."""
     if not isinstance(cfg, dict):

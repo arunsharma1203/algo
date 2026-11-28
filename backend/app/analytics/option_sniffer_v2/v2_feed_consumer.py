@@ -64,10 +64,15 @@ class V2SubscriptionRegistry:
 
     def snapshot_status(self) -> Dict[str, Any]:
         with self._lock:
+            by_pkg: Dict[str, List[str]] = {}
+            for ik, pkgs in sorted(self._v2_refs.items()):
+                for p in pkgs:
+                    by_pkg.setdefault(p, []).append(ik)
             return {
                 "tracked_v2_keys": sorted(self._v2_refs.keys()),
                 "v2_owned_only_keys": sorted(self._v2_owned_only_keys),
                 "evicted_v2_keys": sorted(self._evicted_v2_keys),
+                "by_package": by_pkg,
                 "pressure_yield_count": self._pressure_yield_count,
                 "ws_total_soft_cap": self.ws_total_soft_cap,
                 "v1_reserved_headroom": self.v1_reserved_headroom,

@@ -24,6 +24,8 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview }) {
   const vrp = overview.vrp_telemetry || {};
   const aiml = overview.aiml_passive_telemetry || {};
   const arb = overview.regime_arbitration || {};
+  const readiness = overview.session_readiness || {};
+  const prov = overview.runtime_provenance || {};
   const split = overview.book_performance_split || {};
   const bookARow =
     (overview.book_status_rows || []).find((r) => r.book_id === 'V2_BOOK_A_INTRADAY_CREDIT') || {};
@@ -96,6 +98,9 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview }) {
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
             IV {fmtNum(vrp.atm_iv_pct, 2, '%')} vs HAR {fmtNum(vrp.har_rv_pct, 2, '%')} (Gate &le; 1.15)
+            {vrp.vrp_ratio_horizon_matched !== null && vrp.vrp_ratio_horizon_matched !== undefined
+              ? ` • Horizon ${fmtNum(vrp.vrp_ratio_horizon_matched, 2)} (ON ${fmtNum(vrp.overnight_vol_20d_pct, 1, '%')})`
+              : ''}
           </div>
         </div>
 
@@ -263,6 +268,43 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview }) {
         </div>
         <div className="text-[11px] text-slate-400">
           Observational only (`advisory_gate_applied = false`) &bull; Anti-self-hedge arbitration active
+        </div>
+      </div>
+
+      {/* Session Readiness & Orthogonal Versioned Provenance */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-400">
+        <div className="flex flex-wrap items-center gap-3">
+          <span>
+            Open-Basis (09:15-09:29):{' '}
+            <strong className={readiness.open_basis_ready ? 'text-emerald-400' : 'text-amber-400'}>
+              {readiness.open_basis_ready
+                ? `READY (${Number(readiness.open_basis_pts || 0).toFixed(2)}pt)`
+                : 'AWAITING / BACKFILL'}
+            </strong>
+          </span>
+          <span>
+            Book A Nearest Exp:{' '}
+            <strong className="text-slate-200">
+              {readiness.book_a_nearest_expiry
+                ? `${readiness.book_a_nearest_expiry} (${readiness.book_a_nearest_cal_dte}d${
+                    [3, 4].includes(readiness.book_a_nearest_cal_dte) ? '' : ' • STANDBY'
+                  })`
+                : '—'}
+            </strong>
+          </span>
+          <span>
+            Book B Target Exp:{' '}
+            <strong className="text-slate-200">
+              {readiness.book_b_target_expiry
+                ? `${readiness.book_b_target_expiry} (${readiness.book_b_target_tdte} tdte)`
+                : '—'}
+            </strong>
+          </span>
+        </div>
+        <div className="font-mono text-slate-400">
+          Spec {prov.strategy_spec_hash ? String(prov.strategy_spec_hash).slice(0, 8) : '—'} &bull; Weights{' '}
+          {prov.model_weights_hash ? String(prov.model_weights_hash).slice(0, 8) : '—'} &bull; Base{' '}
+          {overview.config_hash ? String(overview.config_hash).slice(0, 8) : '—'}
         </div>
       </div>
     </div>

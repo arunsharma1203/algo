@@ -51,6 +51,16 @@ from app.analytics.option_sniffer_v2_live.v2_upstox_broker_client import (
     prepare_upstox_v3_order_payload,
     sanitize_upstox_tag,
 )
+from app.analytics.option_sniffer_v2.v2_book_b_engine import compute_close_only_long_ratchet
+from app.analytics.option_sniffer_v2.v2_config import (
+    compute_v2_runtime_provenance,
+    load_v2_preregistration,
+    parse_ist_timestamp_ms,
+)
+from app.analytics.option_sniffer_v2.v2_data_contract import (
+    check_cross_leg_skew,
+    sweep_observed_l5_book,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +166,7 @@ class V2LiveExecutionEngine:
         enforce_wall_clock_guards: Optional[bool] = None,
         max_observer_queue_age_ms: int = 5000,
         max_signal_decision_age_ms: int = 10000,
+        autonomous_position_management: bool = True,
     ):
         self._lock = threading.RLock()
         self.store = V2LiveLedgerStore(db_path)
@@ -176,7 +187,10 @@ class V2LiveExecutionEngine:
         )
         self.max_observer_queue_age_ms = max(500, int(max_observer_queue_age_ms))
         self.max_signal_decision_age_ms = max(1000, int(max_signal_decision_age_ms))
+        self._autonomous_position_management: bool = bool(autonomous_position_management)
         self._paper_svc_ref: Any = None
+        self._latest_quotes_snapshot: Dict[str, Dict[str, Any]] = {}
+        self._last_evaluated_bar_by_pkg: Dict[str, Tuple[str, int]] = {}
 
         # Real HTTP execution uses non-blocking observer worker so broker HTTP never stalls OSV2-QueueWorker
         self._async_observer_dispatch: bool = (
@@ -361,6 +375,70 @@ class V2LiveExecutionEngine:
             and not hb_busy
         )
 
+    def get_active_live_contracts_for_stream(self) -> List[Dict[str, Any]]:
+        """Read-only active live leg contracts for union WebSocket pinning (never acquires engine lock)."""
+        if not self.store.db_exists():
+            return []
+        out: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for pkg in self.store.list_packages(states=OPEN_LIKE_PACKAGE_STATES):
+            legs = pkg.get("legs") or {}
+            for role in ("buy_leg", "short_leg"):
+                leg = legs.get(role) or {}
+                if not isinstance(leg, dict) or leg.get("exit_price") is not None:
+                    continue
+                rem_q = int(leg.get("qty") or 0) - int(leg.get("exited_qty") or 0)
+                ik = str(leg.get("instrument_key") or "").strip()
+                if rem_q > 0 and ik and ik not in seen:
+                    seen.add(ik)
+                    out.append(
+                        {
+                            "instrument_key": ik,
+                            "trading_symbol": str(leg.get("trading_symbol") or ik),
+                            "option_type": leg.get("option_type"),
+                            "strike": leg.get("strike"),
+                            "lot_size": int(leg.get("lot_size") or 65),
+                        }
+                    )
+        return out
+
+    def _sync_paper_service_pins(self) -> None:
+        svc = self._paper_svc_ref
+        if svc is not None and hasattr(svc, "refresh_external_active_pins"):
+            try:
+                svc.refresh_external_active_pins()
+            except Exception as exc:
+                logger.debug("Non-fatal live->paper WS pin refresh skipped: %s", exc)
+
+    def _resolve_live_provenance(self, signal: Dict[str, Any], arm_state: Dict[str, Any]) -> Dict[str, Any]:
+        rp = signal.get("runtime_provenance")
+        if isinstance(rp, dict) and rp.get("strategy_spec_hash") and rp.get("model_weights_hash"):
+            op_env = dict(rp.get("operator_envelope") or {})
+            op_env.setdefault("max_lots_per_book", int(arm_state.get("max_lots_per_book") or 1))
+            if arm_state.get("live_book_scope"):
+                op_env["live_book_scope"] = arm_state["live_book_scope"]
+            return {
+                "strategy_spec_hash": str(rp["strategy_spec_hash"]),
+                "model_weights_hash": str(rp["model_weights_hash"]),
+                "operator_envelope_json": json.dumps(op_env, sort_keys=True, separators=(",", ":"), ensure_ascii=True),
+            }
+        try:
+            cfg, cfg_hash = load_v2_preregistration()
+            comp = compute_v2_runtime_provenance(
+                cfg=cfg,
+                base_config_hash=cfg_hash,
+                enable_v2_4_dual_book=True,
+                lots_per_book=int(arm_state.get("max_lots_per_book") or 1),
+                live_book_scope=arm_state.get("live_book_scope"),
+            )
+            return {
+                "strategy_spec_hash": comp["strategy_spec_hash"],
+                "model_weights_hash": comp["model_weights_hash"],
+                "operator_envelope_json": comp["operator_envelope_json"],
+            }
+        except Exception:
+            return {"strategy_spec_hash": None, "model_weights_hash": None, "operator_envelope_json": None}
+
     def attach_to_paper_service(self, svc: Any = None) -> None:
         """Attaches passive lifecycle listener to OptionSnifferV2Service without mutating cold DBs."""
         try:
@@ -373,7 +451,10 @@ class V2LiveExecutionEngine:
                     self.detach_from_paper_service()
                 self._ensure_observer_worker_started()
                 svc.register_lifecycle_listener(self.on_paper_lifecycle_event)
+                if hasattr(svc, "register_external_active_contracts_provider"):
+                    svc.register_external_active_contracts_provider(self.get_active_live_contracts_for_stream)
                 self._paper_svc_ref = svc
+                self._sync_paper_service_pins()
         except Exception as exc:
             logger.debug("Could not attach V2 live engine to V2 paper service: %s", exc)
 
@@ -382,6 +463,11 @@ class V2LiveExecutionEngine:
         if svc is not None and hasattr(svc, "unregister_lifecycle_listener"):
             try:
                 svc.unregister_lifecycle_listener(self.on_paper_lifecycle_event)
+            except Exception:
+                pass
+        if svc is not None and hasattr(svc, "unregister_external_active_contracts_provider"):
+            try:
+                svc.unregister_external_active_contracts_provider(self.get_active_live_contracts_for_stream)
             except Exception:
                 pass
         self._paper_svc_ref = None
@@ -444,14 +530,40 @@ class V2LiveExecutionEngine:
         """
         if not open_pkgs:
             return 0.0, False
-        quotes: Dict[str, Dict[str, Any]] = {}
+        quotes: Dict[str, Dict[str, Any]] = {
+            str(k): dict(v) for k, v in self._latest_quotes_snapshot.items() if isinstance(v, dict)
+        }
         try:
             from app.analytics.option_sniffer_v2.v2_service import get_option_sniffer_v2_service
 
             svc = self._paper_svc_ref or get_option_sniffer_v2_service()
-            quotes = dict(getattr(svc.unified_engine, "latest_opt_quotes", {}) or {})
+            eng = getattr(svc, "unified_engine", None)
+            raw_map = getattr(eng, "latest_opt_quotes", None) if eng is not None else None
+            if isinstance(raw_map, dict):
+                snap = raw_map.copy()
+                for ik, qd in snap.items():
+                    if not isinstance(qd, dict):
+                        continue
+                    prev_qd = quotes.get(ik)
+                    if prev_qd is None:
+                        quotes[ik] = dict(qd)
+                    else:
+                        new_ts = int(
+                            qd.get("l1_book_timestamp_ms")
+                            or qd.get("availability_ts_ms")
+                            or qd.get("exchange_ltt_ms")
+                            or 0
+                        )
+                        old_ts = int(
+                            prev_qd.get("l1_book_timestamp_ms")
+                            or prev_qd.get("availability_ts_ms")
+                            or prev_qd.get("exchange_ltt_ms")
+                            or 0
+                        )
+                        if new_ts >= old_ts:
+                            quotes[ik] = dict(qd)
         except Exception:
-            quotes = {}
+            pass
 
         now_wall_ms = _now_ms()
         broker_pos_px: Optional[Dict[str, float]] = None
@@ -1547,10 +1659,7 @@ class V2LiveExecutionEngine:
         )
         raw_trig = buy_leg.get("stop_trigger_price")
         if bool(buy_leg.get("derive_stop_from_actual_fill")):
-            if raw_trig is not None and float(raw_trig) > 0:
-                stop_trig_r = max(round_to_nse_tick(float(raw_trig)), fill_derived_stop)
-            else:
-                stop_trig_r = fill_derived_stop
+            stop_trig_r = fill_derived_stop
         elif raw_trig is not None and float(raw_trig) > 0:
             stop_trig_r = round_to_nse_tick(float(raw_trig))
         else:
@@ -1634,6 +1743,7 @@ class V2LiveExecutionEngine:
             if cur_trig > 0 and int(round(new_trig_r * 100)) < int(round(cur_trig * 100)) + 5:
                 return {"ok": True, "status": "UNCHANGED_NO_DOWNWARD_RATCHET", "stop_trigger_price": cur_trig}
 
+            recovered_after_timeout = False
             try:
                 self.broker.modify_gtt_order(
                     {
@@ -1650,6 +1760,27 @@ class V2LiveExecutionEngine:
                         ],
                     }
                 )
+            except BrokerTimeoutAmbiguousError as exc:
+                broker_trig: Optional[float] = None
+                try:
+                    for g in self.broker.get_gtt_orders():
+                        if str(g.get("gtt_order_id") or "") == str(gtt_id):
+                            rules = g.get("rules") or []
+                            if rules and rules[0].get("trigger_price") is not None:
+                                broker_trig = round_to_nse_tick(float(rules[0]["trigger_price"]))
+                            break
+                except Exception:
+                    broker_trig = None
+                if broker_trig is not None and int(round(broker_trig * 100)) >= int(round(new_trig_r * 100)):
+                    new_trig_r = broker_trig
+                    recovered_after_timeout = True
+                else:
+                    self.store.append_audit(
+                        "GTT_RATCHET_MODIFY_AMBIGUOUS",
+                        actor,
+                        {"live_package_id": live_package_id, "gtt_id": gtt_id, "target_trigger": new_trig_r, "error": str(exc)},
+                    )
+                    return {"ok": False, "status": "GTT_MODIFY_TIMEOUT_AMBIGUOUS", "error": str(exc)}
             except Exception as exc:
                 self.store.append_audit(
                     "GTT_RATCHET_MODIFY_WARNING",
@@ -1669,11 +1800,15 @@ class V2LiveExecutionEngine:
                 )
             self.store.upsert_package(pkg)
             self.store.append_audit(
-                "GTT_RATCHET_MODIFIED",
+                "GTT_RATCHET_RECOVERED_AFTER_TIMEOUT" if recovered_after_timeout else "GTT_RATCHET_MODIFIED",
                 actor,
                 {"live_package_id": live_package_id, "gtt_id": gtt_id, "prev_trigger": cur_trig, "new_trigger": new_trig_r},
             )
-            return {"ok": True, "status": "GTT_RATCHET_UPDATED", "stop_trigger_price": new_trig_r}
+            return {
+                "ok": True,
+                "status": "GTT_RATCHET_RECOVERED_AFTER_TIMEOUT" if recovered_after_timeout else "GTT_RATCHET_UPDATED",
+                "stop_trigger_price": new_trig_r,
+            }
 
     def _check_and_enforce_daily_loss_limit(
         self,
@@ -1705,7 +1840,7 @@ class V2LiveExecutionEngine:
                 for p_open in open_pkgs:
                     if p_open.get("state") == "OPEN":
                         try:
-                            ex_r = self.exit_live_package(
+                            ex_r = self._exit_live_package_locked(
                                 live_package_id=str(p_open["live_package_id"]),
                                 reason=f"AUTO_DAILY_LOSS_FLATTEN:{daily_net}",
                                 actor="SAFETY_GUARD",
@@ -1731,6 +1866,11 @@ class V2LiveExecutionEngine:
         return None
 
     def submit_entry_signal(self, signal: Dict[str, Any]) -> Dict[str, Any]:
+        res = self._submit_entry_signal_locked(signal)
+        self._sync_paper_service_pins()
+        return res
+
+    def _submit_entry_signal_locked(self, signal: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             arm_state = self.store.get_arm_state()
             if not arm_state.get("armed"):
@@ -1854,18 +1994,33 @@ class V2LiveExecutionEngine:
                     }
 
             live_package_id = _make_live_package_id(signal_id, book_id, session_date)
+            live_prov = self._resolve_live_provenance(signal, arm_state)
+            entry_bar_open_ms: Optional[int] = None
+            if signal.get("bar_ts"):
+                try:
+                    entry_bar_open_ms = parse_ist_timestamp_ms(str(signal["bar_ts"]))
+                except Exception:
+                    entry_bar_open_ms = None
+            if entry_bar_open_ms is None:
+                entry_bar_open_ms = (_now_ms() // 60_000) * 60_000
+            dec_sig_ms = int(signal.get("decision_ts_ms") or 0)
+            entry_decision_ts_ms = dec_sig_ms if dec_sig_ms > 0 else (int(entry_bar_open_ms) + 60_000)
             pkg: Dict[str, Any] = {
                 "live_package_id": live_package_id,
                 "signal_id": signal_id,
                 "session_date": session_date,
                 "book_id": book_id,
                 "protocol_profile_id": str(signal.get("protocol_profile_id") or arm_state.get("protocol_profile_id") or "V2_BOOK_B_FROZEN_PAPER"),
+                "strategy_spec_hash": live_prov.get("strategy_spec_hash"),
+                "model_weights_hash": live_prov.get("model_weights_hash"),
+                "operator_envelope_json": live_prov.get("operator_envelope_json"),
                 "structure": structure,
                 "state": "OPENING_BUY_WING",
                 "entry_ts_ms": _now_ms(),
                 "exit_ts_ms": None,
                 "exit_reason": None,
                 "legs": {
+                    "entry_bar_ts": str(signal.get("bar_ts") or ""),
                     "buy_leg": {
                         "instrument_key": buy_leg["instrument_key"],
                         "trading_symbol": buy_leg["trading_symbol"],
@@ -1879,7 +2034,10 @@ class V2LiveExecutionEngine:
                         "limit_price": round_to_nse_tick(float(buy_leg["limit_price"])),
                         "entry_price": 0.0,
                         "exit_price": None,
+                        "entry_bar_open_ms": entry_bar_open_ms,
+                        "entry_decision_ts_ms": entry_decision_ts_ms,
                         "stop_trigger_price": buy_leg.get("stop_trigger_price"),
+                        "initial_hard_stop_price": None,
                         "stop_limit_price": buy_leg.get("stop_limit_price"),
                         "derive_stop_from_actual_fill": bool(buy_leg.get("derive_stop_from_actual_fill", False)),
                         "gtt_id": None,
@@ -2007,6 +2165,7 @@ class V2LiveExecutionEngine:
                 if gtt_res["ok"]:
                     pkg["legs"]["buy_leg"]["gtt_id"] = gtt_res["gtt_id"]
                     pkg["legs"]["buy_leg"]["stop_trigger_price"] = gtt_res["stop_trigger_price"]
+                    pkg["legs"]["buy_leg"]["initial_hard_stop_price"] = float(gtt_res["stop_trigger_price"])
                     pkg["legs"]["buy_leg"]["protective_gtt"] = self._build_protective_gtt_record(
                         gtt_res["gtt_id"],
                         buy_filled_qty,
@@ -2327,6 +2486,25 @@ class V2LiveExecutionEngine:
         actor: str = "HUMAN_UI",
     ) -> Dict[str, Any]:
         """Exit an open live package safely. Explicitly permitted even while DISARMED."""
+        res = self._exit_live_package_locked(
+            live_package_id=live_package_id,
+            reason=reason,
+            exit_price=exit_price,
+            short_exit_price=short_exit_price,
+            actor=actor,
+        )
+        self._sync_paper_service_pins()
+        return res
+
+    def _exit_live_package_locked(
+        self,
+        *,
+        live_package_id: str,
+        reason: str = "MANUAL_HUMAN_SQUARE_OFF",
+        exit_price: Optional[float] = None,
+        short_exit_price: Optional[float] = None,
+        actor: str = "HUMAN_UI",
+    ) -> Dict[str, Any]:
         with self._lock:
             pkg = self.store.get_package(live_package_id)
             if not pkg:
@@ -2635,10 +2813,10 @@ class V2LiveExecutionEngine:
         etype = str(ev_copy.get("event_type") or "")
         if self._async_observer_dispatch:
             self._ensure_observer_worker_started()
-            if etype == "PACKAGE_CLOSED":
+            if etype in ("PACKAGE_CLOSED", "COMPLETED_BAR_SNAPSHOT"):
                 self._priority_exit_queue.put(ev_copy)
                 self._observer_wakeup.set()
-                return {"ok": True, "status": "QUEUED_PRIORITY_EXIT"}
+                return {"ok": True, "status": f"QUEUED_PRIORITY_{etype}"}
             if etype == "BAR_MTM_HEARTBEAT":
                 with self._heartbeat_lock:
                     self._latest_heartbeat = ev_copy
@@ -2655,8 +2833,9 @@ class V2LiveExecutionEngine:
 
     def evaluate_independent_live_exits(self, *, now_ms: Optional[int] = None) -> List[Dict[str, Any]]:
         """
-        Independent live position guardian running without waiting on paper lifecycle events:
-        enforces 15:15 IST EOD squareoff, Book A live spread target/stop, and daily MTM loss kill.
+        Independent 5-second live safety guardian running without waiting on paper lifecycle events:
+        enforces 15:15 IST EOD squareoff and daily MTM loss kill (leaving bar-close strategy exits
+        strictly on `evaluate_live_completed_bar` so L1 intrabar flickers never preempt Book A).
         """
         if not self.store.db_exists():
             return []
@@ -2665,15 +2844,11 @@ class V2LiveExecutionEngine:
         now_d = dt_ist.strftime("%Y-%m-%d")
         now_hhmm = dt_ist.hour * 100 + dt_ist.minute
 
-        quotes: Dict[str, Dict[str, Any]] = {}
-        try:
-            if self._paper_svc_ref is not None:
-                quotes = dict(getattr(self._paper_svc_ref.unified_engine, "latest_opt_quotes", {}) or {})
-        except Exception:
-            quotes = {}
+        with self._lock:
+            open_pkgs = self.store.list_packages(states=["OPEN"])
 
         actions: List[Dict[str, Any]] = []
-        for pkg in self.store.list_packages(states=["OPEN"]):
+        for pkg in open_pkgs:
             pid = str(pkg["live_package_id"])
             pkg_dt = str(pkg.get("session_date") or "")
             should_eod = (
@@ -2687,43 +2862,8 @@ class V2LiveExecutionEngine:
                     actor="LIVE_POSITION_GUARDIAN",
                 )
                 actions.append({"live_package_id": pid, "trigger": "EOD_1515", "result": res})
-                continue
 
-            if pkg.get("structure") == "DEFINED_RISK_SPREAD":
-                legs = pkg.get("legs") or {}
-                bl = legs.get("buy_leg") or {}
-                sl = legs.get("short_leg") or {}
-                s_qty = int(sl.get("qty") or 0)
-                s_lot = int(sl.get("lot_size") or 65)
-                s_ent = float(sl.get("entry_price") or 0.0)
-                w_ent = float(bl.get("entry_price") or 0.0)
-                sq = quotes.get(str(sl.get("instrument_key") or "")) or {}
-                wq = quotes.get(str(bl.get("instrument_key") or "")) or {}
-                s_ts = int(sq.get("l1_book_timestamp_ms") or sq.get("availability_ts_ms") or sq.get("exchange_ltt_ms") or 0)
-                w_ts = int(wq.get("l1_book_timestamp_ms") or wq.get("availability_ts_ms") or wq.get("exchange_ltt_ms") or 0)
-                fresh_s = s_ts > 0 and 0 <= (eff_now_ms - s_ts) <= _QUOTE_STALE_MS
-                fresh_w = w_ts > 0 and 0 <= (eff_now_ms - w_ts) <= _QUOTE_STALE_MS
-                if fresh_s and fresh_w and s_qty > 0 and s_ent > w_ent > 0:
-                    s_ask = float(sq.get("raw_ask") or sq.get("ask") or 0.0)
-                    w_bid = float(wq.get("raw_bid") or wq.get("bid") or 0.0)
-                    if s_ask > 0 and w_bid > 0:
-                        net_cr = s_ent - w_ent
-                        curr_deb = s_ask - w_bid
-                        lots_s = max(1.0, float(s_qty) / float(s_lot))
-                        per_pt_cap = (1950.0 * lots_s) / float(s_qty)
-                        tgt_deb = round(net_cr * 0.30, 2)
-                        stop_deb = round(min(net_cr * 1.80, net_cr + per_pt_cap), 2)
-                        if curr_deb <= tgt_deb or curr_deb >= stop_deb:
-                            rsn = "AUTO_LIVE_GUARDIAN_SPREAD_TARGET" if curr_deb <= tgt_deb else "AUTO_LIVE_GUARDIAN_SPREAD_STOP"
-                            res = self.exit_live_package(
-                                live_package_id=pid,
-                                reason=rsn,
-                                exit_price=compute_smart_limit_collar(w_bid, "SELL"),
-                                short_exit_price=compute_smart_limit_collar(s_ask, "BUY"),
-                                actor="LIVE_POSITION_GUARDIAN",
-                            )
-                            actions.append({"live_package_id": pid, "trigger": rsn, "result": res})
-
+        loss_res: Optional[Dict[str, Any]] = None
         with self._lock:
             rem_open = self.store.list_packages(states=OPEN_LIKE_PACKAGE_STATES)
             if rem_open:
@@ -2733,12 +2873,291 @@ class V2LiveExecutionEngine:
                 )
                 if loss_res is not None:
                     actions.append({"trigger": "DAILY_LOSS_LIMIT", "result": loss_res})
+        if isinstance(loss_res, dict) and loss_res.get("flattened_package_ids"):
+            self._sync_paper_service_pins()
+        return actions
+
+    def evaluate_live_completed_bar(self, bar_event: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """
+        Durable Broker-Driven Live Position Manager: evaluates strategy exits and close-only
+        ratchets directly from broker-confirmed entry fills, confirmed residual quantities,
+        and the immutable completed 1m bar snapshot (`COMPLETED_BAR_SNAPSHOT`).
+        """
+        if not self.store.db_exists():
+            return []
+        session_d = str(bar_event.get("session_date") or now_ist_date())
+        bar_ts = str(bar_event.get("bar_ts") or "")
+        decision_ts_ms = int(bar_event.get("decision_ts_ms") or _now_ms())
+        ist_hhmm = int(bar_event.get("ist_hhmm") or 0)
+        if ist_hhmm <= 0:
+            dt_ist = datetime.fromtimestamp(float(decision_ts_ms) / 1000.0, tz=_IST_TZ)
+            ist_hhmm = dt_ist.hour * 100 + dt_ist.minute
+        spot_close = float(bar_event.get("spot_close") or 0.0)
+        tpb_vwap = float(bar_event.get("tpb_vwap") or spot_close)
+        quotes_by_ikey = dict(bar_event.get("quotes_by_ikey") or {})
+        if quotes_by_ikey:
+            self._latest_quotes_snapshot = {
+                str(k): dict(v) for k, v in quotes_by_ikey.items() if isinstance(v, dict)
+            }
+        ev_bar_open_ms = 0
+        if bar_event.get("bar_open_ms"):
+            ev_bar_open_ms = int(bar_event["bar_open_ms"])
+        elif bar_ts:
+            try:
+                ev_bar_open_ms = int(parse_ist_timestamp_ms(bar_ts) or 0)
+            except Exception:
+                ev_bar_open_ms = 0
+
+        with self._lock:
+            open_pkgs = self.store.list_packages(states=["OPEN"])
+
+        actions: List[Dict[str, Any]] = []
+        ratchet_stages = [(12.0, 0.0, 2.0), (22.0, 0.0, 10.0), (35.0, 0.0, 22.0), (50.0, 0.0, 35.0), (70.0, 0.0, 52.0)]
+
+        for pkg in open_pkgs:
+            pid = str(pkg["live_package_id"])
+            structure = str(pkg.get("structure") or "")
+            legs = dict(pkg.get("legs") or {})
+            bl = dict(legs.get("buy_leg") or {})
+
+            is_eod_due = (ist_hhmm >= 1515) or (
+                structure == "DEFINED_RISK_SPREAD" and str(pkg.get("session_date") or "") < session_d
+            )
+            entry_bar_open_ms = int(bl.get("entry_bar_open_ms") or 0)
+            entry_dec_ms = int(
+                bl.get("entry_decision_ts_ms")
+                or ((entry_bar_open_ms + 60_000) if entry_bar_open_ms > 0 else int(pkg.get("entry_ts_ms") or 0))
+            )
+            if not is_eod_due:
+                if (entry_bar_open_ms > 0 and ev_bar_open_ms > 0 and ev_bar_open_ms <= entry_bar_open_ms) or (
+                    entry_dec_ms > 0 and decision_ts_ms <= entry_dec_ms
+                ):
+                    continue
+                persisted_last_ts = str(bl.get("last_bar_ts") or legs.get("last_bar_ts") or "")
+                prev_mem = self._last_evaluated_bar_by_pkg.get(pid)
+                if (
+                    bar_ts and (bar_ts == persisted_last_ts or (prev_mem is not None and prev_mem[0] and bar_ts <= prev_mem[0]))
+                ) or (prev_mem is not None and decision_ts_ms <= prev_mem[1]):
+                    continue
+            self._last_evaluated_bar_by_pkg[pid] = (bar_ts, decision_ts_ms)
+
+            if structure == "SINGLE_LONG":
+                b_ikey = str(bl.get("instrument_key") or "")
+                b_qty = int(bl.get("qty") or 0) - int(bl.get("exited_qty") or 0)
+                lot_sz = int(bl.get("lot_size") or 65)
+                entry_px = float(bl.get("entry_price") or 0.0)
+                if b_qty <= 0 or entry_px <= 0.0 or bl.get("exit_price") is not None:
+                    continue
+                lq = quotes_by_ikey.get(b_ikey)
+                if ist_hhmm >= 1515:
+                    raw_b = float((lq or {}).get("raw_bid") or (lq or {}).get("bid") or 0.0)
+                    res_eod = self.exit_live_package(
+                        live_package_id=pid,
+                        reason="AUTO_EOD_SQUAREOFF_1515",
+                        exit_price=compute_smart_limit_collar(raw_b, "SELL") if raw_b > 0 else None,
+                        actor="LIVE_AUTONOMOUS_OMS",
+                    )
+                    actions.append({"live_package_id": pid, "trigger": "AUTO_EOD_SQUAREOFF_1515", "result": res_eod})
+                    continue
+
+                sw = sweep_observed_l5_book(
+                    quote=lq,
+                    side="SELL",
+                    target_qty=b_qty,
+                    lot_size=lot_sz,
+                    adverse_ticks=1,
+                    max_age_ms=5000,
+                    now_ms=decision_ts_ms,
+                    max_spread_pct=None,
+                    require_observed_l5=False,
+                    allow_fresh_l1_only=True,
+                )
+                if not sw.get("ok"):
+                    continue
+
+                close_px = float(sw["fill_price"])
+                gain_pct = ((close_px - entry_px) / max(0.05, entry_px)) * 100.0
+                held_mins = max(0, int((decision_ts_ms - entry_dec_ms) // 60_000))
+                hard_stop_px = float(bl.get("initial_hard_stop_price") or bl.get("stop_trigger_price") or 0.0)
+                ratchet_px = bl.get("ratchet_stop_price")
+                eff_stop = max(hard_stop_px, float(ratchet_px)) if ratchet_px is not None else hard_stop_px
+                is_bull = str(bl.get("option_type") or "CE").upper() == "CE"
+                vflip_hit = (
+                    spot_close > 0.0
+                    and tpb_vwap > 0.0
+                    and held_mins >= 4
+                    and (
+                        (is_bull and spot_close < tpb_vwap - 18.0)
+                        or ((not is_bull) and spot_close > tpb_vwap + 18.0)
+                    )
+                )
+
+                exit_reason: Optional[str] = None
+                if eff_stop > 0.0 and close_px <= eff_stop:
+                    exit_reason = (
+                        "AUTO_CLOSE_ONLY_RATCHET_STOP"
+                        if (ratchet_px is not None and float(ratchet_px) > hard_stop_px + 0.01)
+                        else "AUTO_PLANNED_HARD_SL_HIT"
+                    )
+                elif held_mins >= 45 and gain_pct < 10.0:
+                    exit_reason = "AUTO_STAGNATION_TIME_STOP"
+                elif vflip_hit:
+                    exit_reason = "AUTO_SPOT_VWAP_FLIP_EXIT"
+
+                if exit_reason:
+                    raw_bid = float((lq or {}).get("raw_bid") or (lq or {}).get("bid") or 0.0)
+                    res_ex = self.exit_live_package(
+                        live_package_id=pid,
+                        reason=exit_reason,
+                        exit_price=compute_smart_limit_collar(raw_bid, "SELL") if raw_bid > 0 else None,
+                        actor="LIVE_AUTONOMOUS_OMS",
+                    )
+                    actions.append({"live_package_id": pid, "trigger": exit_reason, "result": res_ex})
+                    continue
+
+                prev_best = float(bl.get("best_close_pts") or entry_px)
+                best_close = max(prev_best, close_px)
+                prev_r_num = float(ratchet_px) if ratchet_px is not None else None
+                new_r = compute_close_only_long_ratchet(entry_px, best_close, prev_r_num, ratchet_stages)
+                new_r_tick = round_to_nse_tick(float(new_r), mode="adverse_buy", allow_zero_settlement=False) if new_r is not None else None
+                cur_gtt_trig = float(bl.get("stop_trigger_price") or 0.0)
+                with self._lock:
+                    cur_pkg = self.store.get_package(pid)
+                    if cur_pkg and cur_pkg["state"] == "OPEN":
+                        cur_bl = cur_pkg["legs"]["buy_leg"]
+                        cur_gtt_trig = float(cur_bl.get("stop_trigger_price") or 0.0)
+                        old_best = float(cur_bl.get("best_close_pts") or entry_px)
+                        cur_r = cur_bl.get("ratchet_stop_price")
+                        best_changed = best_close > (old_best + 1e-6)
+                        ratchet_changed = new_r_tick is not None and (cur_r is None or new_r_tick > float(cur_r) + 1e-6)
+                        if not cur_bl.get("live_bar_managed") or best_changed or ratchet_changed:
+                            cur_bl["best_close_pts"] = best_close
+                            cur_bl["live_bar_managed"] = True
+                            cur_bl["last_bar_ts"] = bar_ts
+                            if new_r_tick is not None:
+                                cur_bl["ratchet_stop_price"] = max(float(cur_r), new_r_tick) if cur_r is not None else new_r_tick
+                            self.store.upsert_package(cur_pkg)
+                if new_r_tick is not None and int(round(new_r_tick * 100)) >= int(round(cur_gtt_trig * 100)) + 5:
+                    res_sync = self.sync_protective_ratchet_stop(
+                        live_package_id=pid,
+                        new_stop_trigger=new_r_tick,
+                        actor="LIVE_AUTONOMOUS_OMS",
+                    )
+                    actions.append({"live_package_id": pid, "trigger": "RATCHET_GTT_SYNC", "result": res_sync})
+
+            elif structure == "DEFINED_RISK_SPREAD":
+                sl = dict(legs.get("short_leg") or {})
+                w_qty = int(bl.get("qty") or 0) - int(bl.get("exited_qty") or 0)
+                s_qty = int(sl.get("qty") or 0) - int(sl.get("exited_qty") or 0)
+                s_lot = int(sl.get("lot_size") or bl.get("lot_size") or 65)
+                w_ent = float(bl.get("entry_price") or 0.0)
+                s_ent = float(sl.get("entry_price") or 0.0)
+                if w_qty <= 0 or s_qty <= 0 or w_ent <= 0.0 or s_ent <= w_ent:
+                    continue
+                wq = quotes_by_ikey.get(str(bl.get("instrument_key") or ""))
+                sq = quotes_by_ikey.get(str(sl.get("instrument_key") or ""))
+                if ist_hhmm >= 1515 or str(pkg.get("session_date") or "") < session_d:
+                    raw_wb = float((wq or {}).get("raw_bid") or (wq or {}).get("bid") or 0.0)
+                    raw_sa = float((sq or {}).get("raw_ask") or (sq or {}).get("ask") or 0.0)
+                    res_a_eod = self.exit_live_package(
+                        live_package_id=pid,
+                        reason="AUTO_BOOK_A_INTRADAY_EOD_1515",
+                        exit_price=compute_smart_limit_collar(raw_wb, "SELL") if raw_wb > 0 else None,
+                        short_exit_price=compute_smart_limit_collar(raw_sa, "BUY") if raw_sa > 0 else None,
+                        actor="LIVE_AUTONOMOUS_OMS",
+                    )
+                    actions.append({"live_package_id": pid, "trigger": "AUTO_BOOK_A_INTRADAY_EOD_1515", "result": res_a_eod})
+                    continue
+
+                sw_w = sweep_observed_l5_book(
+                    wq, "SELL", w_qty, s_lot, 1, 5000, decision_ts_ms, max_spread_pct=None, require_observed_l5=False, allow_fresh_l1_only=True
+                )
+                sw_s = sweep_observed_l5_book(
+                    sq, "BUY", s_qty, s_lot, 1, 5000, decision_ts_ms, max_spread_pct=None, require_observed_l5=False, allow_fresh_l1_only=True
+                )
+                if not sw_w.get("ok") or not sw_s.get("ok"):
+                    continue
+                skew_ok, _, _ = check_cross_leg_skew(
+                    wq,
+                    sq,
+                    max_skew_ms=5000,
+                    consumed_ts_a=sw_w.get("consumed_ts_ms"),
+                    consumed_ts_b=sw_s.get("consumed_ts_ms"),
+                )
+                if not skew_ok:
+                    continue
+
+                cur_debit = round(float(sw_s["fill_price"]) - float(sw_w["fill_price"]), 2)
+                init_credit = round(s_ent - w_ent, 2)
+                lots_s = max(1.0, float(s_qty) / float(s_lot))
+                target_debit = round(init_credit * 0.30, 2)
+                hard_debit = round(min(init_credit * 1.80, init_credit + (1950.0 * lots_s) / float(s_qty)), 2)
+                ratchet_debit = legs.get("ratchet_max_debit_pts")
+                decay_pct = ((init_credit - cur_debit) / max(0.05, init_credit)) * 100.0
+                if decay_pct >= 45.0:
+                    ratchet_debit = init_credit if ratchet_debit is None else min(float(ratchet_debit), init_credit)
+
+                with self._lock:
+                    cur_pkg = self.store.get_package(pid)
+                    if cur_pkg and cur_pkg["state"] == "OPEN":
+                        cur_legs = cur_pkg["legs"]
+                        cur_r_deb = cur_legs.get("ratchet_max_debit_pts")
+                        r_deb_changed = ratchet_debit is not None and (
+                            cur_r_deb is None or float(ratchet_debit) < float(cur_r_deb) - 1e-6
+                        )
+                        if not cur_legs.get("live_bar_managed") or r_deb_changed:
+                            cur_legs["live_bar_managed"] = True
+                            cur_legs["buy_leg"]["live_bar_managed"] = True
+                            cur_legs["last_bar_ts"] = bar_ts
+                            if ratchet_debit is not None:
+                                cur_legs["ratchet_max_debit_pts"] = float(ratchet_debit)
+                            self.store.upsert_package(cur_pkg)
+
+                eff_stop = min(hard_debit, float(ratchet_debit)) if ratchet_debit is not None else hard_debit
+                exit_a_rsn: Optional[str] = None
+                if cur_debit <= target_debit:
+                    exit_a_rsn = "AUTO_CREDIT_DECAY_TARGET_70PCT"
+                elif cur_debit >= eff_stop:
+                    exit_a_rsn = (
+                        "AUTO_CLOSE_ONLY_BREAKEVEN_RATCHET"
+                        if (ratchet_debit is not None and float(ratchet_debit) < hard_debit - 0.01)
+                        else "AUTO_CLOSE_ONLY_STOP_1P8X"
+                    )
+                if exit_a_rsn:
+                    raw_wb = float((wq or {}).get("raw_bid") or (wq or {}).get("bid") or 0.0)
+                    raw_sa = float((sq or {}).get("raw_ask") or (sq or {}).get("ask") or 0.0)
+                    res_a_ex = self.exit_live_package(
+                        live_package_id=pid,
+                        reason=exit_a_rsn,
+                        exit_price=compute_smart_limit_collar(raw_wb, "SELL") if raw_wb > 0 else None,
+                        short_exit_price=compute_smart_limit_collar(raw_sa, "BUY") if raw_sa > 0 else None,
+                        actor="LIVE_AUTONOMOUS_OMS",
+                    )
+                    actions.append({"live_package_id": pid, "trigger": exit_a_rsn, "result": res_a_ex})
+
+        loss_res_bar: Optional[Dict[str, Any]] = None
+        with self._lock:
+            rem_open = self.store.list_packages(states=OPEN_LIKE_PACKAGE_STATES)
+            if rem_open:
+                arm_state = self.store.get_arm_state()
+                loss_res_bar = self._check_and_enforce_daily_loss_limit(
+                    session_d, arm_state, rem_open, flatten_on_breach=True
+                )
+                if loss_res_bar is not None:
+                    actions.append({"trigger": "DAILY_LOSS_LIMIT", "result": loss_res_bar})
+        if isinstance(loss_res_bar, dict) and loss_res_bar.get("flattened_package_ids"):
+            self._sync_paper_service_pins()
         return actions
 
     def _process_paper_lifecycle_event_sync(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(event, dict) or event.get("run_mode") != "FORWARD_PAPER":
             return None
         etype = str(event.get("event_type") or "")
+
+        if etype == "COMPLETED_BAR_SNAPSHOT":
+            if self._autonomous_position_management:
+                return {"ok": True, "actions": self.evaluate_live_completed_bar(event)}
+            return None
 
         if etype == "PACKAGE_OPENED":
             if not self.store.db_exists():
@@ -2772,10 +3191,12 @@ class V2LiveExecutionEngine:
                 live_sig = {
                     "signal_id": str(event.get("signal_id") or pkg_snap.get("signal_id") or ""),
                     "session_date": str(event.get("session_date") or pkg_snap.get("session_date") or ""),
+                    "bar_ts": event.get("bar_ts") or pkg_snap.get("entry_bar_ts"),
                     "decision_ts_ms": event.get("decision_ts_ms"),
                     "enqueued_wall_ts_ms": event.get("enqueued_wall_ts_ms"),
                     "book_id": book_id_ev,
                     "protocol_profile_id": str(arm_state.get("protocol_profile_id") or "V2_BOOK_B_FROZEN_PAPER"),
+                    "runtime_provenance": event.get("runtime_provenance"),
                     "structure": "SINGLE_LONG",
                     "quote_fresh_ok": True,
                     "quote_snapshot": dict(q_snap) if isinstance(q_snap, dict) else {},
@@ -2789,7 +3210,7 @@ class V2LiveExecutionEngine:
                         "lot_size": lot_sz,
                         "limit_price": collar_px,
                         "order_type": "LIMIT",
-                        "stop_trigger_price": ls.get("hard_stop"),
+                        "stop_trigger_price": None,
                         "derive_stop_from_actual_fill": True,
                     },
                 }
@@ -2807,10 +3228,12 @@ class V2LiveExecutionEngine:
                 live_sig = {
                     "signal_id": str(event.get("signal_id") or pkg_snap.get("signal_id") or ""),
                     "session_date": str(event.get("session_date") or pkg_snap.get("session_date") or ""),
+                    "bar_ts": event.get("bar_ts") or pkg_snap.get("entry_bar_ts"),
                     "decision_ts_ms": event.get("decision_ts_ms"),
                     "enqueued_wall_ts_ms": event.get("enqueued_wall_ts_ms"),
                     "book_id": book_id_ev,
                     "protocol_profile_id": str(arm_state.get("protocol_profile_id") or "V2_4_PAPER_DUAL_BOOK"),
+                    "runtime_provenance": event.get("runtime_provenance"),
                     "structure": "DEFINED_RISK_SPREAD",
                     "quote_fresh_ok": True,
                     "quote_snapshot": dict(sq) if isinstance(sq, dict) else {},
@@ -2844,23 +3267,32 @@ class V2LiveExecutionEngine:
         if etype == "BAR_MTM_HEARTBEAT":
             if not self.store.db_exists():
                 return None
+            loss_res_hb: Optional[Dict[str, Any]] = None
             with self._lock:
                 open_pkgs = self.store.list_packages(states=OPEN_LIKE_PACKAGE_STATES)
                 if not open_pkgs:
                     return None
                 arm_state = self.store.get_arm_state()
-                return self._check_and_enforce_daily_loss_limit(
+                loss_res_hb = self._check_and_enforce_daily_loss_limit(
                     str(event.get("session_date") or now_ist_date()),
                     arm_state,
                     open_pkgs,
                     flatten_on_breach=True,
                 )
+            if isinstance(loss_res_hb, dict) and loss_res_hb.get("flattened_package_ids"):
+                self._sync_paper_service_pins()
+            return loss_res_hb
 
         if etype == "RATCHET_UPDATED":
             if not self.store.db_exists():
                 return None
             sig_id = str(event.get("signal_id") or "")
             pkg = self.store.get_package_by_signal(sig_id)
+            if self._autonomous_position_management and (
+                self._paper_svc_ref is not None
+                or (isinstance(pkg, dict) and ((pkg.get("legs") or {}).get("buy_leg") or {}).get("live_bar_managed"))
+            ):
+                return {"ok": True, "status": "IGNORED_LIVE_AUTONOMOUS_OMS"}
             res = None
             if pkg and pkg["state"] == "OPEN" and pkg["structure"] == "SINGLE_LONG" and event.get("new_ratchet_stop") is not None:
                 res = self.sync_protective_ratchet_stop(
@@ -2868,16 +3300,19 @@ class V2LiveExecutionEngine:
                     new_stop_trigger=float(event["new_ratchet_stop"]),
                     actor="V2_STRATEGY_RATCHET",
                 )
+            loss_res_rat: Optional[Dict[str, Any]] = None
             with self._lock:
                 arm_state = self.store.get_arm_state()
                 open_pkgs = self.store.list_packages(states=OPEN_LIKE_PACKAGE_STATES)
                 if arm_state.get("armed") or open_pkgs:
-                    self._check_and_enforce_daily_loss_limit(
+                    loss_res_rat = self._check_and_enforce_daily_loss_limit(
                         str(event.get("session_date") or now_ist_date()),
                         arm_state,
                         open_pkgs,
                         flatten_on_breach=True,
                     )
+            if isinstance(loss_res_rat, dict) and loss_res_rat.get("flattened_package_ids"):
+                self._sync_paper_service_pins()
             return res
 
         if etype == "PACKAGE_CLOSED":
@@ -2885,6 +3320,18 @@ class V2LiveExecutionEngine:
                 return None
             sig_id = str(event.get("signal_id") or "")
             pkg = self.store.get_package_by_signal(sig_id)
+            if self._autonomous_position_management:
+                if pkg and pkg["state"] in OPEN_LIKE_PACKAGE_STATES:
+                    self.store.append_audit(
+                        "PAPER_CLOSE_IGNORED_LIVE_AUTONOMOUS_OMS",
+                        "LIVE_AUTONOMOUS_OMS",
+                        {
+                            "live_package_id": pkg["live_package_id"],
+                            "signal_id": sig_id,
+                            "paper_exit_reason": event.get("exit_reason"),
+                        },
+                    )
+                return {"ok": True, "status": "IGNORED_LIVE_AUTONOMOUS_OMS"}
             if pkg and pkg["state"] in OPEN_LIKE_PACKAGE_STATES:
                 q_map = event.get("quote_by_ikey") or {}
                 buy_ikey = str((pkg["legs"].get("buy_leg") or {}).get("instrument_key") or "")
@@ -2910,6 +3357,11 @@ class V2LiveExecutionEngine:
 
     def reconcile_with_broker(self, *, actor: str = "RECONCILER") -> Dict[str, Any]:
         """Reconciles pending/ambiguous V2 intents, GTT protection, partial exits, and product-scoped positions."""
+        res = self._reconcile_with_broker_locked(actor=actor)
+        self._sync_paper_service_pins()
+        return res
+
+    def _reconcile_with_broker_locked(self, *, actor: str = "RECONCILER") -> Dict[str, Any]:
         with self._lock:
             broker_orders = self.broker.get_orders()
             broker_positions = self.broker.get_positions()

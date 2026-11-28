@@ -249,6 +249,9 @@ class V2LiveLedgerStore:
                         (now_ist_iso(), now_ist_iso()),
                     )
                 conn.execute("COMMIT;")
+                self._ensure_live_column(conn, "osv2_live_packages", "strategy_spec_hash", "TEXT")
+                self._ensure_live_column(conn, "osv2_live_packages", "model_weights_hash", "TEXT")
+                self._ensure_live_column(conn, "osv2_live_packages", "operator_envelope_json", "TEXT")
                 self._initialized = True
             except Exception:
                 try:
@@ -258,6 +261,12 @@ class V2LiveLedgerStore:
                 raise
             finally:
                 conn.close()
+
+    @staticmethod
+    def _ensure_live_column(conn: sqlite3.Connection, table: str, col_name: str, col_def: str) -> None:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table});").fetchall()}
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def};")
 
     @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -566,8 +575,9 @@ class V2LiveLedgerStore:
                     live_package_id, signal_id, session_date, book_id, protocol_profile_id,
                     structure, state, entry_ts_ms, exit_ts_ms, exit_reason, legs_json,
                     realized_gross_inr, realized_friction_inr, realized_net_inr,
-                    reconciled_at_iso, unresolved_fault, updated_at_iso
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reconciled_at_iso, unresolved_fault, updated_at_iso,
+                    strategy_spec_hash, model_weights_hash, operator_envelope_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(live_package_id) DO UPDATE SET
                     state=excluded.state,
                     exit_ts_ms=excluded.exit_ts_ms,
@@ -578,7 +588,10 @@ class V2LiveLedgerStore:
                     realized_net_inr=excluded.realized_net_inr,
                     reconciled_at_iso=excluded.reconciled_at_iso,
                     unresolved_fault=excluded.unresolved_fault,
-                    updated_at_iso=excluded.updated_at_iso;
+                    updated_at_iso=excluded.updated_at_iso,
+                    strategy_spec_hash=COALESCE(excluded.strategy_spec_hash, osv2_live_packages.strategy_spec_hash),
+                    model_weights_hash=COALESCE(excluded.model_weights_hash, osv2_live_packages.model_weights_hash),
+                    operator_envelope_json=COALESCE(excluded.operator_envelope_json, osv2_live_packages.operator_envelope_json);
                 """,
                 (
                     pkg["live_package_id"],
@@ -598,6 +611,9 @@ class V2LiveLedgerStore:
                     pkg.get("reconciled_at_iso"),
                     pkg.get("unresolved_fault"),
                     now_ist_iso(),
+                    pkg.get("strategy_spec_hash"),
+                    pkg.get("model_weights_hash"),
+                    pkg.get("operator_envelope_json"),
                 ),
             )
 

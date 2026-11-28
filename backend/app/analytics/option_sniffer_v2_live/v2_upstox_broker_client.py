@@ -420,6 +420,7 @@ class MockV2BrokerClient:
         self.inject_gtt_place_fail: bool = False
         self.inject_gtt_cancel_fail: bool = False
         self.inject_gtt_timeout_applied: bool = False
+        self.inject_gtt_modify_timeout_applied: bool = False
         self.inject_order_delay_sec: float = 0.0
         self.inject_resting_polls_before_fill: Dict[str, int] = {}
         self.inject_unfilled_resting_keys: Set[str] = set()
@@ -706,6 +707,9 @@ class MockV2BrokerClient:
             if gid in self._gtts:
                 self._gtts[gid].update(clean)
             self.call_log.append({"method": "modify_gtt_order", "gtt_order_id": gid, "payload": clean})
+            if self.inject_gtt_modify_timeout_applied:
+                self.inject_gtt_modify_timeout_applied = False
+                raise BrokerTimeoutAmbiguousError("Injected GTT modify timeout AFTER broker updated trigger.")
             return {"status": "success", "data": {"gtt_order_ids": [gid]}}
 
     def cancel_gtt_order(self, gtt_id: str, *, is_emergency: bool = True) -> Dict[str, Any]:

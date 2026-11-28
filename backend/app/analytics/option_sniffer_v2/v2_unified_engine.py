@@ -51,6 +51,7 @@ from app.analytics.option_sniffer_v2.v2_book_b_engine import (
 from app.analytics.option_sniffer_v2.v2_config import (
     IST_TZ,
     bar_open_label_from_ms,
+    compute_v2_runtime_provenance,
     is_nse_trading_session,
     ist_hhmm_from_ms,
     parse_ist_timestamp_ms,
@@ -220,6 +221,8 @@ class V2UnifiedEventEngine:
             self.sim.set_runtime_lot_multiplier(
                 self.lots_per_book, enable_v2_4_dual_book=self.enable_v2_4_dual_book
             )
+        self.runtime_provenance: Dict[str, Any] = {}
+        self._refresh_runtime_provenance()
         self.market_db_path = market_db_path
         self.persist_bars_and_checkpoints = bool(persist_bars_and_checkpoints)
         self.on_package_opened_cb = on_package_opened_cb
@@ -272,8 +275,24 @@ class V2UnifiedEventEngine:
         if self.persist_bars_and_checkpoints:
             self.recover_from_db()
 
+    def _refresh_runtime_provenance(self) -> Dict[str, Any]:
+        self.runtime_provenance = compute_v2_runtime_provenance(
+            cfg=self.cfg,
+            base_config_hash=self.cfg_hash,
+            enable_v2_4_dual_book=self.enable_v2_4_dual_book,
+            enable_book_a_opt_in=self.enable_book_a_opt_in,
+            book_b_params=self.book_b_params,
+            book_a_intraday_spec=V2_BOOK_A_INTRADAY_CREDIT_SPEC,
+            paper_execution_mode=self.paper_execution_mode,
+            lots_per_book=self.lots_per_book,
+        )
+        if hasattr(self.sim, "set_runtime_provenance"):
+            self.sim.set_runtime_provenance(self.runtime_provenance)
+        return self.runtime_provenance
+
     def set_paper_execution_mode(self, mode: str) -> str:
         self.paper_execution_mode = _normalize_paper_mode(mode)
+        self._refresh_runtime_provenance()
         return self.paper_execution_mode
 
     def set_lots_per_book(self, lots: int) -> int:
@@ -282,6 +301,7 @@ class V2UnifiedEventEngine:
             self.sim.set_runtime_lot_multiplier(
                 self.lots_per_book, enable_v2_4_dual_book=self.enable_v2_4_dual_book
             )
+        self._refresh_runtime_provenance()
         return self.lots_per_book
 
     def _ensure_prior_history(self, session_date: str) -> Dict[str, Any]:
@@ -514,10 +534,16 @@ class V2UnifiedEventEngine:
                         4,
                     )
                     self.prior_daily_rvs.append(rv_d)
+                    spot_open_0915 = (
+                        float(self.completed_bars[0]["spot_o"])
+                        if self.completed_bars and self.completed_bars[0]["bar_open_ts"][11:16] == "09:15"
+                        else None
+                    )
                     if self.persist_bars_and_checkpoints:
                         self.store.upsert_session_summary(
                             session_date=self.session_date,
                             rv_ann_pct=rv_d,
+                            spot_open=spot_open_0915,
                             spot_close=spot_last,
                             vix_close=float(v_last) if v_last else None,
                             bars_count=len(self.completed_bars),
@@ -611,6 +637,9 @@ class V2UnifiedEventEngine:
                 "observed_intraday_min_equity_inr": self.sim.observed_intraday_min_equity_by_date.get(dt),
                 "stress_intraday_min_equity_inr": self.sim.stress_intraday_min_equity_by_date.get(dt, eod_mtm),
                 "open_basis_fail_summary": dict(self.open_basis_fail_counts),
+                "strategy_spec_hash": self.runtime_provenance.get("strategy_spec_hash"),
+                "model_weights_hash": self.runtime_provenance.get("model_weights_hash"),
+                "operator_envelope_json": self.runtime_provenance.get("operator_envelope_json"),
             }
         )
 
@@ -640,6 +669,31 @@ class V2UnifiedEventEngine:
                 "open_basis_fail_summary": dict(self.open_basis_fail_counts),
             }
         )
+
+        if self.run_mode == "FORWARD_PAPER" and dt == self.session_date and len(self.completed_bars) >= 120:
+            hm_end = str(self.completed_bars[-1].get("bar_open_ts") or "")[11:16]
+            if len(hm_end) == 5 and (int(hm_end[:2]) * 100 + int(hm_end[3:5])) >= 1525:
+                prev_ind = compute_causal_bar_indicators(self.completed_bars)
+                n_ret = max(1, len(self.completed_bars) - 1)
+                rv_d = round(
+                    math.sqrt(252.0 * (374.0 / float(n_ret)) * max(0.0, float(prev_ind.get("r2_sum_today") or 0.0))) * 100.0,
+                    4,
+                )
+                spot_open_0915 = (
+                    float(self.completed_bars[0]["spot_o"])
+                    if str(self.completed_bars[0].get("bar_open_ts") or "")[11:16] == "09:15"
+                    else None
+                )
+                v_last = next((b["vix_c"] for b in reversed(self.completed_bars) if b.get("vix_c")), None)
+                self.store.upsert_session_summary(
+                    session_date=dt,
+                    rv_ann_pct=rv_d,
+                    spot_open=spot_open_0915,
+                    spot_close=float(self.completed_bars[-1]["spot_c"]),
+                    vix_close=float(v_last) if v_last else None,
+                    bars_count=len(self.completed_bars),
+                    updated_ts_ms=self.last_usable_event_ts_ms,
+                )
 
     @staticmethod
     def _classify_execution_availability(
@@ -791,6 +845,9 @@ class V2UnifiedEventEngine:
                 "quote_timestamps": quote_ts,
                 "execution_availability": exec_avail,
                 "is_breakout_bar": is_brk,
+                "strategy_spec_hash": self.runtime_provenance.get("strategy_spec_hash"),
+                "model_weights_hash": self.runtime_provenance.get("model_weights_hash"),
+                "operator_envelope_json": self.runtime_provenance.get("operator_envelope_json"),
             }
         )
 
@@ -1054,6 +1111,22 @@ class V2UnifiedEventEngine:
                     )
 
         if self.on_lifecycle_event_cb is not None:
+            self._emit_lifecycle_event(
+                {
+                    "event_type": "COMPLETED_BAR_SNAPSHOT",
+                    "run_mode": self.run_mode,
+                    "session_date": dt,
+                    "bar_ts": bar_open_ts,
+                    "bar_open_ms": bar_open_ms,
+                    "bar_close_ms": bar_close_ms,
+                    "decision_ts_ms": decision_ts_ms,
+                    "ist_hhmm": eval_hhmm,
+                    "spot_close": float(ind["spot_close"]),
+                    "tpb_vwap": float(ind["tpb_vwap"] or ind["spot_close"]),
+                    "quotes_by_ikey": {k: dict(v) for k, v in self.latest_opt_quotes.items()},
+                    "runtime_provenance": dict(self.runtime_provenance),
+                }
+            )
             self._emit_lifecycle_event(
                 {
                     "event_type": "BAR_MTM_HEARTBEAT",
@@ -2329,6 +2402,114 @@ class V2UnifiedEventEngine:
             "bars_total": len(self.completed_bars),
             "orb30_ready": bool(self.last_indicators.get("orb30_ready")),
             "sequence_gap_count": self.sequence_gap_count,
+        }
+
+    def backfill_open_basis_from_1m_candles(
+        self,
+        session_date: str,
+        spot_candles_1m: List[Tuple[Any, float, float, float, float]],
+        fut_candles_1m: List[Tuple[Any, float, float, float, float]],
+        fut_contract_meta: Dict[str, Any],
+        now_ms: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        Strictly causal recovery of `09:15..09:29` opening basis median from completed 1m
+        Spot + front-month Futures candles (`bar_close_ms <= now_ms`) when V2 starts after 09:30.
+        """
+        if now_ms <= 0:
+            return {"recovered": False, "reason": "INVALID_NOW_MS"}
+        if self.session_date is not None and self.session_date != session_date:
+            return {"recovered": False, "reason": "SESSION_MISMATCH"}
+        if self.open_basis_ref is not None:
+            return {
+                "recovered": False,
+                "reason": "OPEN_BASIS_ALREADY_SET",
+                "sample_count": len(self.open_basis_samples),
+            }
+        fut_ok, fut_rsn = validate_nifty_futures_identity(fut_contract_meta or {})
+        if not fut_ok:
+            return {"recovered": False, "reason": f"INVALID_FUT_CONTRACT:{fut_rsn}"}
+
+        def _index_0915_0929(candles: List[Tuple[Any, float, float, float, float]]) -> Dict[str, Tuple[int, float]]:
+            out_m: Dict[str, Tuple[int, float]] = {}
+            for c in candles or []:
+                try:
+                    c_ms = parse_ist_timestamp_ms(str(c[0]))
+                    c_dt, ts_n, _, b_close_ms, _ = bar_open_label_from_ms(c_ms)
+                    c_px = float(c[4])
+                except Exception:
+                    continue
+                if (
+                    c_dt == session_date
+                    and "09:15:00" <= ts_n[11:19] <= "09:29:00"
+                    and b_close_ms <= int(now_ms)
+                    and c_px > 0.0
+                ):
+                    out_m[ts_n] = (b_close_ms, c_px)
+            return out_m
+
+        spot_by_ts = _index_0915_0929(spot_candles_1m)
+        fut_by_ts = _index_0915_0929(fut_candles_1m)
+        matched_ts = sorted(set(spot_by_ts.keys()) & set(fut_by_ts.keys()))
+        if not matched_ts:
+            return {"recovered": False, "reason": "NO_SYNCHRONIZED_0915_0929_CANDLES"}
+
+        max_skew = int(self.cfg["quote_hygiene"]["max_spot_fut_sync_skew_ms"])
+        max_age = int(self.cfg["quote_hygiene"]["max_entry_quote_age_ms"])
+        for ts_n in matched_ts:
+            s_close_ms, s_px = spot_by_ts[ts_n]
+            f_close_ms, f_px = fut_by_ts[ts_n]
+            sq = {
+                "instrument_key": "NSE_INDEX|Nifty 50",
+                "underlying": "NIFTY",
+                "spot_ltp": s_px,
+                "availability_ts_ms": s_close_ms,
+                "exchange_ltt_ms": s_close_ms,
+                "source_ts_proven": True,
+            }
+            fq = {
+                "instrument_key": fut_contract_meta["instrument_key"],
+                "underlying": "NIFTY",
+                "trading_symbol": fut_contract_meta.get("trading_symbol") or fut_contract_meta["instrument_key"],
+                "expiry": fut_contract_meta["expiry"],
+                "fut_ltp": f_px,
+                "availability_ts_ms": f_close_ms,
+                "exchange_ltt_ms": f_close_ms,
+                "source_ts_proven": True,
+            }
+            expected_c = self.open_basis_samples[0] if self.open_basis_samples else None
+            chk = check_spot_futures_sync(
+                sq,
+                fq,
+                max_skew_ms=max_skew,
+                max_age_ms=max_age,
+                now_ms=max(s_close_ms, f_close_ms),
+                expected_fut_contract=expected_c,
+            )
+            if chk.get("ok"):
+                self.open_basis_samples.append(chk)
+
+        if not self.open_basis_samples:
+            return {"recovered": False, "reason": "NO_VALID_SYNC_SAMPLES"}
+
+        pts_list = [float(s["basis_pts"]) for s in self.open_basis_samples]
+        med_pts = round(float(statistics.median(pts_list)), 4)
+        self.open_basis_ref = {
+            **self.open_basis_samples[-1],
+            "basis_pts": med_pts,
+            "sample_count": len(pts_list),
+            "sample_basis_pts": pts_list,
+            "aggregation": "MEDIAN_0915_0929_CAUSAL_1M_BACKFILL",
+        }
+        if self.persist_bars_and_checkpoints and self.session_date:
+            self._persist_session_snapshot_locked(self.session_date)
+        return {
+            "recovered": True,
+            "session_date": session_date,
+            "sample_count": len(pts_list),
+            "basis_pts": med_pts,
+            "fut_instrument_key": fut_contract_meta["instrument_key"],
+            "fut_expiry": fut_contract_meta["expiry"],
         }
 
     def flush(self, uncertainty_blocks: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
