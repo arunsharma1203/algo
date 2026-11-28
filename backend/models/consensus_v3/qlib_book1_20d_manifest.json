@@ -1,5 +1,5 @@
 {
-  "model_id": "qlib_v3_book1_20d_cs_ridge",
+  "model_id": "qlib_v3_1_book1_20d_cs_ridge",
   "declared_horizon": "20_TRADING_DAYS_OPEN_TO_OPEN",
   "features": [
     "INTERCEPT",
@@ -11,17 +11,31 @@
   ],
   "l2_penalty": 3000.0,
   "weights": [
-    0.001827,
-    0.184975,
-    0.058569,
-    0.125757,
-    -0.249544,
-    -0.110301
+    0.001691,
+    0.162192,
+    0.06507,
+    0.121908,
+    -0.243689,
+    -0.107217
   ],
   "ols_intercept_pct": 0.0,
-  "ols_slope": 1.077765,
-  "train_samples": 62499,
-  "max_train_date": "2026-09-23",
-  "artifact_sha256": "3d5b094d06a3877003c24b03fd45d66c1ef646b671db080f2033333afda7f20c",
-  "trained_at": "2026-11-16T18:09:56.969240"
+  "ols_slope": 1.05291,
+  "ols_calibration_source": "HELD_OUT_VALIDATION_22D_EMBARGO_SHRUNK",
+  "embargo_trading_days": 22,
+  "val_rank_ic": 0.0111,
+  "train_ew_20d_drift_bps": 60.0,
+  "inner_train_samples": 51647,
+  "val_samples": 11281,
+  "train_samples": 63593,
+  "train_date_range": [
+    "2019-01-14",
+    "2025-04-09"
+  ],
+  "val_date_range": [
+    "2025-05-20",
+    "2026-10-23"
+  ],
+  "max_train_date": "2026-11-27",
+  "artifact_sha256": "9c61ee7dc6fd885bb13fdbb29939f0f3c8de8fb62bc94e027cff4ddc7c64c848",
+  "trained_at": "2026-11-28T22:10:36.099106"
 }

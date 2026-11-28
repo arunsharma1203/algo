@@ -17,7 +17,7 @@ import sqlite3
 import json
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 
 import numpy as np
@@ -158,26 +158,79 @@ class ConsensusMetaFeatureExtractor:
             features["score_spread"] = float(abs(q_score - l_score) / 100.0)
             features["is_buy_direction"] = 1.0 if direction in ("BUY", "BULLISH") else 0.0
 
-            # GROUP B: Market Regime
-            dt_str = timestamp[:10]
+            # GROUP B: Market Regime (strictly causal: pre-15:35 IST uses completed T-1 daily bars, never same-day incomplete/future EOD!)
+            ts_clean = str(timestamp or "").replace("T", " ").strip()
+            dt_str = ts_clean[:10]
+            hm_str = ts_clean[11:16] if len(ts_clean) >= 16 else "15:45"
+            daily_cmp_op = "<" if hm_str < "15:35" else "<="
             cursor = db_conn.cursor()
-            
-            cursor.execute("""
-                SELECT 
+
+            cursor.execute(f"""
+                SELECT
                     COUNT(*),
                     SUM(CASE WHEN close > open THEN 1 ELSE 0 END),
                     SUM(CASE WHEN close < open THEN 1 ELSE 0 END),
                     AVG((close - open) / (open + 1e-9) * 100.0)
                 FROM ohlcv
-                WHERE timeframe = '1d' AND date <= ?
-                AND date = (SELECT MAX(date) FROM ohlcv WHERE timeframe = '1d' AND date <= ?)
+                WHERE timeframe = '1d' AND date >= '1990-01-01' AND date {daily_cmp_op} ?
+                AND date = (SELECT MAX(date) FROM ohlcv WHERE timeframe = '1d' AND date >= '1990-01-01' AND date {daily_cmp_op} ?)
             """, (dt_str, dt_str))
-            
+
             b_row = cursor.fetchone()
             tot = b_row[0] if b_row and b_row[0] else 0
             adv = b_row[1] if b_row and b_row[1] else 0
             dec = b_row[2] if b_row and b_row[2] else 0
             mean_ret = float(b_row[3] or 0.0) if b_row else 0.0
+
+            # Causal intraday market breadth/return from completed 15m bars (bar_start + 15m <= decision_ts)
+            if len(ts_clean) >= 16:
+                try:
+                    ts_dt = datetime.strptime(ts_clean[:19], "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    try:
+                        ts_dt = datetime.strptime(ts_clean[:16], "%Y-%m-%d %H:%M")
+                    except ValueError:
+                        ts_dt = None
+            else:
+                ts_dt = None
+            completed_15m_cutoff = (
+                (ts_dt - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+                if ts_dt is not None
+                else ts_clean
+            )
+
+            # Prefer completed same-day 15m intraday breadth during market hours when available
+            if ts_dt is not None and hm_str < "15:35":
+                cursor.execute("""
+                    WITH day_15m AS (
+                        SELECT
+                            ticker,
+                            FIRST_VALUE(open) OVER (PARTITION BY ticker ORDER BY date ASC) AS sess_open,
+                            LAST_VALUE(close) OVER (
+                                PARTITION BY ticker ORDER BY date ASC
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                            ) AS curr_close
+                        FROM ohlcv
+                        WHERE timeframe = '15m'
+                          AND date >= ?
+                          AND date <= ?
+                    ),
+                    uniq_sym AS (
+                        SELECT DISTINCT ticker, sess_open, curr_close FROM day_15m WHERE sess_open > 0
+                    )
+                    SELECT
+                        COUNT(*),
+                        SUM(CASE WHEN curr_close > sess_open THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN curr_close < sess_open THEN 1 ELSE 0 END),
+                        AVG((curr_close - sess_open) / sess_open * 100.0)
+                    FROM uniq_sym
+                """, (f"{dt_str} 09:00:00", completed_15m_cutoff))
+                b15_row = cursor.fetchone()
+                if b15_row and (b15_row[0] or 0) >= 20:
+                    tot = b15_row[0]
+                    adv = b15_row[1] or 0
+                    dec = b15_row[2] or 0
+                    mean_ret = float(b15_row[3] or 0.0)
 
             breadth_ratio = float((adv - dec) / (tot + 1e-9)) if tot > 0 else 0.0
             features["market_breadth_adv_dec"] = float(np.clip(breadth_ratio, -1.0, 1.0))
@@ -202,16 +255,28 @@ class ConsensusMetaFeatureExtractor:
             features["sector_aligned"] = 1.0 if is_aligned else 0.0
             features["sector_pct_from_open"] = float(np.clip(sec_open_pct, -5.0, 5.0))
 
-            # GROUP D: Relative Strength
-            cursor.execute("""
-                SELECT open, close FROM ohlcv
-                WHERE ticker = ? AND timeframe = '1d' AND date <= ?
-                ORDER BY date DESC LIMIT 1
-            """, (ticker, dt_str))
-            stk_row = cursor.fetchone()
+            # GROUP D: Relative Strength (strictly completed intraday session return or T-1 daily return)
             stk_1d_ret = 0.0
-            if stk_row and stk_row[0] and stk_row[0] > 0:
-                stk_1d_ret = (float(stk_row[1]) - float(stk_row[0])) / float(stk_row[0]) * 100.0
+            used_intra_rs = False
+            if ts_dt is not None and hm_str < "15:35":
+                cursor.execute("""
+                    SELECT open, close FROM ohlcv
+                    WHERE ticker = ? AND timeframe = '15m' AND date >= ? AND date <= ?
+                    ORDER BY date ASC
+                """, (ticker, f"{dt_str} 09:00:00", completed_15m_cutoff))
+                s15_rows = cursor.fetchall()
+                if s15_rows and s15_rows[0][0] and float(s15_rows[0][0]) > 0:
+                    stk_1d_ret = (float(s15_rows[-1][1]) - float(s15_rows[0][0])) / float(s15_rows[0][0]) * 100.0
+                    used_intra_rs = True
+            if not used_intra_rs:
+                cursor.execute(f"""
+                    SELECT open, close FROM ohlcv
+                    WHERE ticker = ? AND timeframe = '1d' AND date >= '1990-01-01' AND date {daily_cmp_op} ?
+                    ORDER BY date DESC LIMIT 1
+                """, (ticker, dt_str))
+                stk_row = cursor.fetchone()
+                if stk_row and stk_row[0] and float(stk_row[0]) > 0:
+                    stk_1d_ret = (float(stk_row[1]) - float(stk_row[0])) / float(stk_row[0]) * 100.0
 
             features["stock_vs_market_rs"] = float(np.clip(stk_1d_ret - mean_ret, -20.0, 20.0))
             
@@ -282,13 +347,13 @@ class ConsensusMetaFeatureExtractor:
                 features["finbert_aligned"] = 0.0
                 features["finbert_contradicting"] = 0.0
 
-            # GROUP G: Mathematical Chart / Price Structure (OHLCV 15m)
+            # GROUP G: Mathematical Chart / Price Structure (OHLCV 15m strictly completed: bar_start + 15m <= decision_ts)
             cursor.execute("""
                 SELECT date, open, high, low, close, volume
                 FROM ohlcv
                 WHERE ticker = ? AND timeframe = '15m' AND date <= ?
                 ORDER BY date DESC LIMIT 40
-            """, (ticker, timestamp))
+            """, (ticker, completed_15m_cutoff))
             c_rows = cursor.fetchall()
 
             if c_rows and len(c_rows) >= 20:

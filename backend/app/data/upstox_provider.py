@@ -871,23 +871,21 @@ def fetch_upstox_candles(ticker: str, interval: str = "15m", period: str = "60d"
     df = df.drop_duplicates(subset=['datetime']).sort_values('datetime').reset_index(drop=True)
     df.drop(columns=['oi'], inplace=True, errors='ignore')
 
-    # 3. Resample if 15m or 5m was requested
-    if is_resample_15m:
-        df = df.set_index('datetime').resample('15min').agg({
+    # 3. Resample if 15m or 5m was requested and strictly strip incomplete forming bars
+    if is_resample_15m or is_resample_5m:
+        bucket_mins = 15 if is_resample_15m else 5
+        freq_rule = f"{bucket_mins}min"
+        df = df.set_index('datetime').resample(freq_rule).agg({
             'open': 'first',
             'high': 'max',
             'low': 'min',
             'close': 'last',
             'volume': 'sum'
         }).dropna().reset_index()
-    elif is_resample_5m:
-        df = df.set_index('datetime').resample('5min').agg({
-            'open': 'first',
-            'high': 'max',
-            'low': 'min',
-            'close': 'last',
-            'volume': 'sum'
-        }).dropna().reset_index()
+        if not df.empty:
+            dt_tz = df['datetime'].dt.tz
+            now_cmp = pd.Timestamp.now(tz=dt_tz) if dt_tz is not None else pd.Timestamp.now()
+            df = df[(df['datetime'] + pd.Timedelta(minutes=bucket_mins)) <= now_cmp].reset_index(drop=True)
 
     return df
 
@@ -1028,36 +1026,53 @@ _SECTOR_CACHE_TTL_SEC: float = 30.0
 
 def _extract_l1_depth(q_val: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Safely extracts top-of-book L1 bid/ask quotes from Upstox `/market-quote/quotes` `depth` payload.
+    Safely extracts top-of-book L1 + 5-level (`bidAskQuote` / `depth`) order-book liquidity,
+    imbalance, and microprice from Upstox `/market-quote/quotes` payload.
     Returns fail-closed `None` fields when depth is missing, empty, or zero.
     """
     best_bid: Optional[float] = None
     best_ask: Optional[float] = None
     best_bid_qty: Optional[int] = None
     best_ask_qty: Optional[int] = None
+    l5_bid_qty: int = 0
+    l5_ask_qty: int = 0
 
     depth = q_val.get("depth")
     if isinstance(depth, dict):
         buys = depth.get("buy")
-        if isinstance(buys, list) and buys and isinstance(buys[0], dict):
-            try:
-                bp = float(buys[0].get("price") or 0.0)
-                if bp > 0.0:
-                    best_bid = bp
-                    bq = buys[0].get("quantity")
-                    best_bid_qty = int(float(bq)) if bq is not None else None
-            except (TypeError, ValueError):
-                pass
+        if isinstance(buys, list) and buys:
+            for idx_b, b_lvl in enumerate(buys[:5]):
+                if not isinstance(b_lvl, dict):
+                    continue
+                try:
+                    bp = float(b_lvl.get("price") or 0.0)
+                    bq_raw = b_lvl.get("quantity")
+                    bq_val = int(float(bq_raw)) if bq_raw is not None else 0
+                    if bp > 0.0:
+                        if idx_b == 0:
+                            best_bid = bp
+                            best_bid_qty = bq_val if bq_raw is not None else None
+                        if bq_val > 0:
+                            l5_bid_qty += bq_val
+                except (TypeError, ValueError):
+                    pass
         sells = depth.get("sell")
-        if isinstance(sells, list) and sells and isinstance(sells[0], dict):
-            try:
-                ap = float(sells[0].get("price") or 0.0)
-                if ap > 0.0:
-                    best_ask = ap
-                    aq = sells[0].get("quantity")
-                    best_ask_qty = int(float(aq)) if aq is not None else None
-            except (TypeError, ValueError):
-                pass
+        if isinstance(sells, list) and sells:
+            for idx_s, s_lvl in enumerate(sells[:5]):
+                if not isinstance(s_lvl, dict):
+                    continue
+                try:
+                    ap = float(s_lvl.get("price") or 0.0)
+                    aq_raw = s_lvl.get("quantity")
+                    aq_val = int(float(aq_raw)) if aq_raw is not None else 0
+                    if ap > 0.0:
+                        if idx_s == 0:
+                            best_ask = ap
+                            best_ask_qty = aq_val if aq_raw is not None else None
+                        if aq_val > 0:
+                            l5_ask_qty += aq_val
+                except (TypeError, ValueError):
+                    pass
 
     spread_bps: Optional[float] = None
     is_crossed = False
@@ -1068,11 +1083,25 @@ def _extract_l1_depth(q_val: Dict[str, Any]) -> Dict[str, Any]:
         is_crossed = best_ask < best_bid
 
     has_l1_depth = bool(best_bid is not None and best_ask is not None and not is_crossed)
+    microprice: Optional[float] = None
+    if has_l1_depth and (best_bid_qty or 0) > 0 and (best_ask_qty or 0) > 0:
+        microprice = round(
+            (best_bid * best_ask_qty + best_ask * best_bid_qty) / float(best_bid_qty + best_ask_qty),
+            4,
+        )
+    obi_l5: Optional[float] = None
+    if has_l1_depth and (l5_bid_qty + l5_ask_qty) > 0:
+        obi_l5 = round((l5_bid_qty - l5_ask_qty) / float(l5_bid_qty + l5_ask_qty), 4)
+
     return {
         "best_bid": best_bid,
         "best_ask": best_ask,
         "best_bid_qty": best_bid_qty,
         "best_ask_qty": best_ask_qty,
+        "l5_bid_qty": l5_bid_qty if has_l1_depth else None,
+        "l5_ask_qty": l5_ask_qty if has_l1_depth else None,
+        "obi_l5": obi_l5,
+        "microprice": microprice,
         "spread_bps": spread_bps,
         "is_crossed_book": is_crossed,
         "has_l1_depth": has_l1_depth,
@@ -1190,6 +1219,10 @@ def fetch_upstox_bulk_quotes(
                             "best_ask": l1["best_ask"],
                             "best_bid_qty": l1["best_bid_qty"],
                             "best_ask_qty": l1["best_ask_qty"],
+                            "l5_bid_qty": l1.get("l5_bid_qty"),
+                            "l5_ask_qty": l1.get("l5_ask_qty"),
+                            "obi_l5": l1.get("obi_l5"),
+                            "microprice": l1.get("microprice"),
                             "spread_bps": l1["spread_bps"],
                             "is_crossed_book": l1["is_crossed_book"],
                             "has_l1_depth": l1["has_l1_depth"],

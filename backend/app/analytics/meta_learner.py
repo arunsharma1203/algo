@@ -305,13 +305,18 @@ class TradeMetaLearner:
                 raise MetaLearnerIntegrationError(f"Empirical inference failed: {e}")
 
         elif self.runtime_mode == "HEURISTIC":
-            # Calibrated dynamic range preserving Bayesian prior
-            macro_bonus = 0.07 if macro_aligned else -0.07
-            vol_bonus = 0.04 if norm_vol >= 1.5 else (-0.03 if norm_vol < 0.7 else 0.01)
-            sent_bonus = 0.04 * norm_sent
-            found_bonus = 0.04 * agreement
+            # Signed directional conviction adjustment: preserves P(UP) semantics on SHORT/BEARISH setups
+            dir_sign = 1.0 if is_bullish else -1.0
+            centered_prior = 0.50 + (norm_conf - 0.50) * 0.80
+            macro_shift = dir_sign * (0.07 if macro_aligned else -0.07)
+            vol_shift = dir_sign * (0.04 if norm_vol >= 1.5 else (-0.03 if norm_vol < 0.7 else 0.01))
+            sent_shift = 0.04 * norm_sent
+            if tfm_ret or chr_ret:
+                found_shift = float(np.clip(0.04 * (tfm_ret + chr_ret) / 2.0, -0.05, 0.05))
+            else:
+                found_shift = dir_sign * 0.03 * agreement
 
-            blended_prob = (norm_conf * 0.78) + macro_bonus + vol_bonus + sent_bonus + found_bonus + 0.10
+            blended_prob = centered_prior + macro_shift + vol_shift + sent_shift + found_shift
             blended_prob = max(0.05, min(0.95, blended_prob))
             final_score = round(blended_prob * 100.0, 1)
             calibrator_input_type = "HEURISTIC"

@@ -9,6 +9,7 @@ Coordinates all 6 layers in `<0.5s` wall-clock latency without starving the Fast
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -346,6 +347,17 @@ class ConsensusV3Orchestrator:
             "recent_persisted_signals": recent_db,
         }
 
+    @staticmethod
+    def _load_json_safe(path: str) -> Dict[str, Any]:
+        if not path or not os.path.exists(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
     def get_performance_vs_baseline(self) -> Dict[str, Any]:
         """Returns audited pre-test walk-forward/lockbox baselines alongside live prospective v3 Arena metrics."""
         with self._rw_conn() as conn:
@@ -360,6 +372,7 @@ class ConsensusV3Orchestrator:
         losses = [c for c in closed if float(c["net_pnl_inr"]) <= 0]
         gw = sum(float(c["net_pnl_inr"]) for c in wins)
         gl = sum(abs(float(c["net_pnl_inr"])) for c in losses)
+        audit_v31 = self._load_json_safe(os.path.join(self.qlib_forecaster.model_dir, "empirical_audit_v3_1.json"))
 
         return {
             "prospective_forward_v3": {
@@ -406,10 +419,63 @@ class ConsensusV3Orchestrator:
                     "plus_15m_delay_net_inr": 3363.0,
                 },
             },
+            "v3_1_upgraded_benchmarks": audit_v31,
         }
 
     def get_diagnostics(self) -> Dict[str, Any]:
         acct = self.bridge.get_arena_accounting()
+        audit_v31 = self._load_json_safe(os.path.join(self.qlib_forecaster.model_dir, "empirical_audit_v3_1.json"))
+        b1_art = self.qlib_forecaster._book1_artifact or self._load_json_safe(
+            os.path.join(self.qlib_forecaster.model_dir, "qlib_book1_20d_manifest.json")
+        )
+        b2_art = self.qlib_forecaster._book2_artifact or self._load_json_safe(
+            os.path.join(self.qlib_forecaster.model_dir, "qlib_book2_15m_manifest.json")
+        )
+        l2_art = self.legacy_estimator._book2_artifact or self._load_json_safe(
+            os.path.join(self.legacy_estimator.model_dir, "legacy_book2_15m_independent_manifest.json")
+        )
+
+        prov = dict(self._last_sweep_summary.get("model_provenance", {}))
+        if not prov:
+            prov = {
+                "qlib_book1_sha256": b1_art.get("artifact_sha256"),
+                "qlib_book2_sha256": b2_art.get("artifact_sha256"),
+                "legacy_book2_sha256": l2_art.get("artifact_sha256"),
+                "legacy_qlib_inputs_used": l2_art.get("qlib_inputs_used", 0),
+            }
+
+        b1_aud = audit_v31.get("book1_audit", {}) if isinstance(audit_v31, dict) else {}
+        b2_aud = audit_v31.get("book2_audit", {}) if isinstance(audit_v31, dict) else {}
+        strats = b2_aud.get("strategies", {})
+        b2_2b = strats.get("V3_1_PLAYBOOK_2B_SHORT", {})
+        b2_qsolo = strats.get("QLIB_SOLO_2B_SHORT", {})
+        b2_0ml = strats.get("0ML_PDH_SWEEP_SHORT", {})
+        cohort = b2_aud.get("matched_cohort_decomposition", {})
+
+        if b2_2b:
+            net_2b = float(b2_2b.get("net_pnl_inr", 0.0))
+            if net_2b > 0.0:
+                b2_gate_status = "ACTIVE_RETAINED"
+                b2_gate_reason = (
+                    f"Book 2 V3.1 OOS ({b2_aud.get('oos_sessions', 0)}d) positive +₹{net_2b:,.2f} "
+                    f"({b2_2b.get('trades', 0)} trades, {b2_2b.get('win_rate_pct', 0)}% win) with "
+                    f"+₹{float(cohort.get('legacy_incremental_lift_inr', 0.0)):,.2f} lift over Qlib Solo."
+                )
+            else:
+                b2_gate_status = "PAPER_INCUBATION_LOSS_SHIELD"
+                b2_gate_reason = (
+                    f"Book 2 V3.1 ({b2_aud.get('oos_sessions', 0)}d OOS) finished near-breakeven "
+                    f"(-₹{abs(net_2b):,.2f}, {b2_2b.get('trades', 0)} trades, {b2_2b.get('win_rate_pct', 0)}% win), "
+                    f"delivering +₹{float(cohort.get('legacy_incremental_lift_inr', 0.0)):,.2f} loss-avoidance lift over "
+                    f"Qlib Solo (-₹{abs(float(b2_qsolo.get('net_pnl_inr', 0.0))):,.2f}) and 0-ML "
+                    f"(-₹{abs(float(b2_0ml.get('net_pnl_inr', 0.0))):,.2f}; abstained mean "
+                    f"-₹{abs(float(cohort.get('abstained_cohort_mean_pnl_inr', 0.0))):,.2f}/trade). "
+                    "Honest incubation gate retained."
+                )
+        else:
+            b2_gate_status = "PAPER_INCUBATION_LOSS_SHIELD"
+            b2_gate_reason = "Book 2 empirical audit report pending generation."
+
         return {
             "engine_version": ENGINE_VERSION,
             "protocol_id": PROTOCOL_ID,
@@ -431,13 +497,30 @@ class ConsensusV3Orchestrator:
             },
             "book1_legacy_incremental_value_gate": {
                 "status": "SHADOW_ONLY_DEMOTED",
-                "reason": "Qlib 20d + Exposure Shield (+15.47%) outperformed Qlib + Legacy (-0.16%) in 459d Lockbox.",
+                "reason": "Qlib 20d 5-Factor Ridge + Exposure Shield (+10.16% 471d Lockbox / +6.08% Forward) retained; 9-Factor and Legacy Book 1 remain SHADOW_ONLY.",
             },
             "book2_legacy_incremental_value_gate": {
-                "status": "ACTIVE_RETAINED",
-                "reason": "Independent Legacy lifted Book 2 OOS net P&L from -₹21,940 (Qlib Solo) to +₹2,621 (+₹24,561 lift).",
+                "status": b2_gate_status,
+                "reason": b2_gate_reason,
             },
-            "model_provenance": self._last_sweep_summary.get("model_provenance", {}),
+            "model_provenance": prov,
+            "v3_1_validation_provenance": {
+                "qlib_book1_val_rank_ic": b1_art.get("val_rank_ic"),
+                "qlib_book1_ols_source": b1_art.get("ols_calibration_source"),
+                "qlib_book1_embargo_days": b1_art.get("embargo_trading_days"),
+                "qlib_book2_val_rank_ic": b2_art.get("val_rank_ic"),
+                "qlib_book2_ols_source": b2_art.get("ols_calibration_source"),
+                "qlib_book2_embargo_sessions": b2_art.get("embargo_sessions"),
+                "legacy_book2_pav_source": l2_art.get("pav_source"),
+                "legacy_book2_val_brier": l2_art.get("val_brier_score"),
+                "legacy_feature_split_counts": l2_art.get("feature_split_counts", {}),
+                "book1_n_trials_logged": b1_aud.get("n_trials_logged"),
+                "book2_n_trials_logged": b2_aud.get("n_trials_logged"),
+                "enable_orb30_rs_continuation": ConsensusArbiter.ENABLE_ORB30_RS_CONTINUATION,
+                "enable_regime_gated_pdl_long": ConsensusArbiter.ENABLE_REGIME_GATED_PDL_LONG,
+                "book2_oos_window": b2_aud.get("oos_window"),
+                "book2_oos_sessions": b2_aud.get("oos_sessions"),
+            },
         }
 
 

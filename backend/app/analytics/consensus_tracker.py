@@ -637,12 +637,34 @@ class ConsensusTracker:
                     logger.info(f"[ConsensusTracker] Point-in-time ratcheted SL to Breakeven ₹{sl} for trade #{tid} ({ticker})")
 
                 if outcome and exit_price is not None:
-                    pnl_pct = round(((exit_price - entry) / entry * 100.0) if direction == "BUY" else ((entry - exit_price) / entry * 100.0), 2)
+                    gross_pnl_pct = round(((exit_price - entry) / entry * 100.0) if direction == "BUY" else ((entry - exit_price) / entry * 100.0), 2)
+                    net_pnl_pct = gross_pnl_pct
+                    try:
+                        from app.analytics.consensus_v3.math_and_costs import compute_nse_cnc_charges, compute_nse_mis_charges
+                        std_shares = max(1, int(50000.0 // max(1.0, entry)))
+                        charges = (
+                            compute_nse_cnc_charges(entry, exit_price, std_shares)
+                            if strat == "SWING"
+                            else compute_nse_mis_charges(entry, exit_price, std_shares, direction=direction, passive_entry=False)
+                        )
+                        net_pnl_pct = round(gross_pnl_pct - float(charges.get("total_cost_bps", 0.0)) / 100.0, 2)
+                    except Exception:
+                        pass
+                    pnl_pct = gross_pnl_pct
                     cur.execute("""
                         UPDATE consensus_trade_history
                         SET status = 'CLOSED', outcome = ?, exit_price = ?, profit_pct = ?, exit_time = ?
                         WHERE id = ?
                     """, (outcome, exit_price, pnl_pct, now_str, tid))
+                    try:
+                        det_row = cur.execute("SELECT details_json FROM consensus_trade_history WHERE id = ?", (tid,)).fetchone()
+                        det_obj = json.loads(det_row[0]) if (det_row and det_row[0]) else {}
+                        if isinstance(det_obj, dict):
+                            det_obj["gross_profit_pct"] = gross_pnl_pct
+                            det_obj["net_profit_pct"] = net_pnl_pct
+                            cur.execute("UPDATE consensus_trade_history SET details_json = ? WHERE id = ?", (json.dumps(det_obj), tid))
+                    except Exception:
+                        pass
                     conn.commit()
 
                     # Also update mirrored record in ml_trade_history

@@ -393,6 +393,14 @@ class SmartScannerPipeline:
                             pass
 
                         # Persist recommendation strictly as NOT_A_POSITION (0.0% heat)
+                        merged_explanation = {
+                            **(q_res.explanation or {}),
+                            **(q_res.telemetry or {}),
+                        }
+                        clean_probs = [
+                            round(p * 100.0, 1) if abs(float(p)) <= 1.0 else round(float(p), 1)
+                            for p in (q_res.base_probs or (50.0, 50.0, 50.0))
+                        ]
                         save_ml_trade(
                             ticker=q_res.ticker,
                             is_bullish=q_res.is_bullish,
@@ -402,7 +410,7 @@ class SmartScannerPipeline:
                             tp2=round(tp2_val, 2),
                             confidence=directional_conf,
                             trade_type=trade_type,
-                            explanation=q_res.telemetry,
+                            explanation=merged_explanation,
                             source="MANUAL",
                             position_type="NOT_A_POSITION"
                         )
@@ -420,11 +428,12 @@ class SmartScannerPipeline:
                             "trade_type": trade_type,
                             "timeframe": candle_interval,
                             "base_probs": {
-                                "rf": round(q_res.base_probs[0] * 100, 1),
-                                "gb": round(q_res.base_probs[1] * 100, 1),
-                                "svc": round(q_res.base_probs[2] * 100, 1)
+                                "rf": clean_probs[0],
+                                "gb": clean_probs[1],
+                                "svc": clean_probs[2]
                             },
-                            "explanation": q_res.telemetry,
+                            "explanation": merged_explanation,
+                            "telemetry": q_res.telemetry,
                             "timestamp": datetime.now().isoformat()
                         }
 

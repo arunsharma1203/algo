@@ -581,9 +581,22 @@ def evaluate_ticker(
             if not runway_ok:
                 qualified = False
                 rejection_reason = runway_reason
-        elif qualification_threshold > 0 and calibrated_score < qualification_threshold:
-            qualified = False
-            rejection_reason = f"Below threshold ({calibrated_score:.1f}% < {qualification_threshold:.1f}%)"
+        elif qualification_threshold > 0:
+            eff_cal_conf = calibrated_score if is_bullish else (100.0 - calibrated_score)
+            if eff_cal_conf < qualification_threshold:
+                qualified = False
+                rejection_reason = f"Below threshold ({eff_cal_conf:.1f}% < {qualification_threshold:.1f}%)"
+
+    # Geometric Chart Patterns (strictly causal on completed bars <= decision time)
+    chart_pattern_info = {"detected": False, "pattern_name": "NONE", "confidence": 0.0}
+    try:
+        from app.analytics.chart_patterns import ChartPatternEngine
+        c_df = ml_df.iloc[-40:].copy()
+        if "date" not in c_df.columns:
+            c_df = c_df.reset_index().rename(columns={c_df.columns[0]: "date"})
+        chart_pattern_info = ChartPatternEngine.analyze_patterns(c_df, direction="BUY" if is_bullish else "SELL")
+    except Exception:
+        pass
 
     pipeline["qualified"] = qualified
     pipeline["macro_permitted"] = dir_ok
@@ -622,6 +635,9 @@ def evaluate_ticker(
         "chronos": chronos_dict,
         "fno_pcr": fno_info.get("pcr") if fno_info else None,
         "fno_max_pain": fno_info.get("max_pain") if fno_info else None,
+        "fno_buildup": fno_info.get("buildup") if fno_info else None,
+        "chart_patterns": chart_pattern_info,
+        "pattern_name": chart_pattern_info.get("pattern_name") if chart_pattern_info.get("detected") else None,
         "champion_version": champ_v,
         "source": source,
         "pipeline_components": pipeline,

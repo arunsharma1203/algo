@@ -27,6 +27,7 @@ os.environ["MLFLOW_DISABLE_AGENT_HINT"] = "1"
 import qlib
 from qlib.data import D
 from qlib.data.dataset import DatasetH
+from qlib.data.dataset.processor import Processor
 from qlib.contrib.data.handler import Alpha158, Alpha360
 from qlib.contrib.model.gbdt import LGBModel
 
@@ -40,6 +41,37 @@ from app.data.historical_data_layer import get_db_path
 from app.analytics.trade_economics import compute_trade_friction_pct
 
 logger = logging.getLogger(__name__)
+
+
+class SameSessionIntradayLabelMasker(Processor):
+    """
+    Masks 15m intraday forward labels to NaN whenever row `t + horizon_bars`
+    crosses an overnight session boundary, preventing overnight gap leakage into
+    intraday labels before DropnaLabel executes.
+    """
+
+    def __init__(self, horizon_bars: int = 1, fields_group: str = "label"):
+        self.horizon_bars = max(1, int(horizon_bars))
+        self.fields_group = fields_group
+
+    def is_for_infer(self) -> bool:
+        return False
+
+    def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+        if df is None or df.empty:
+            return df
+        dt_vals = pd.to_datetime(df.index.get_level_values(0))
+        inst_vals = df.index.get_level_values(1)
+        dates = pd.Series(dt_vals.date, index=df.index)
+        fut_dates = dates.groupby(inst_vals, sort=False).shift(-self.horizon_bars)
+        cross_day_mask = (fut_dates.isna()) | (dates != fut_dates)
+        if isinstance(df.columns, pd.MultiIndex):
+            label_cols = [c for c in df.columns if str(c[0]).lower() == self.fields_group]
+        else:
+            label_cols = [c for c in df.columns if "LABEL" in str(c).upper()]
+        if label_cols:
+            df.loc[cross_day_mask, label_cols] = np.nan
+        return df
 
 
 class QlibTrainer:
@@ -1011,8 +1043,12 @@ class QlibTrainer:
             )
 
             # Stage 4: DATASET_BUILD
-            purge_bars = max(2, horizon_days)
-            embargo_bars = 2
+            if freq == "15min":
+                purge_bars = max(25, horizon_days)
+                embargo_bars = max(5, 2)
+            else:
+                purge_bars = max(2, horizon_days)
+                embargo_bars = 2
             segments = TemporalSplitter.partition_dates(
                 cal_strs,
                 train_ratio=0.70,
@@ -1042,10 +1078,15 @@ class QlibTrainer:
             # Stage 5: FEATURE_GENERATION
             fam = feature_family.upper()
             label_expr = ["Ref($close, -%d)/$close - 1" % horizon_days]
+            session_mask_proc = (
+                [SameSessionIntradayLabelMasker(horizon_bars=horizon_days)]
+                if freq == "15min"
+                else []
+            )
             if target_definition == "CROSS_SECTIONAL_RANK":
-                learn_proc = [{'class': 'DropnaLabel'}, {'class': 'CSZScoreNorm', 'kwargs': {'fields_group': 'label'}}]
+                learn_proc = session_mask_proc + [{'class': 'DropnaLabel'}, {'class': 'CSZScoreNorm', 'kwargs': {'fields_group': 'label'}}]
             else:
-                learn_proc = [{'class': 'DropnaLabel'}]
+                learn_proc = session_mask_proc + [{'class': 'DropnaLabel'}]
 
             dh_kwargs = {
                 "instruments": clean_insts,

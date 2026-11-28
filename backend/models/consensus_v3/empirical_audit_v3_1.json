@@ -1,0 +1,240 @@
+{
+  "generated_at": "2026-11-28T22:10:03.619240",
+  "book1_audit": {
+    "n_trials_logged": 5,
+    "selected_champion": "v3_1_5f_shrunk_l2_3000",
+    "lockbox_2025_2026": {
+      "ew_benchmark": {
+        "mode": "EW_BENCHMARK",
+        "ret_pct": 10.8,
+        "net_pnl_inr": 43183.33,
+        "max_dd_pct": 13.49,
+        "pf": 0.0,
+        "trades": 0,
+        "days": 471
+      },
+      "published_12_1_mom": {
+        "mode": "PUBLISHED_12_1_MOM",
+        "ret_pct": -2.41,
+        "net_pnl_inr": -9655.44,
+        "max_dd_pct": 20.52,
+        "sharpe": 0.03,
+        "pf": 0.66,
+        "closed_trades": 64,
+        "days": 471
+      },
+      "v3_0_5feat_l2_3000": {
+        "mode": "QLIB_5F",
+        "ret_pct": 10.16,
+        "net_pnl_inr": 40653.25,
+        "max_dd_pct": 15.16,
+        "sharpe": 0.46,
+        "pf": 1.3,
+        "closed_trades": 77,
+        "days": 471
+      },
+      "v3_1_5f_shrunk_l2_3000": {
+        "mode": "QLIB_5F_SHRUNK",
+        "ret_pct": 10.16,
+        "net_pnl_inr": 40653.25,
+        "max_dd_pct": 15.16,
+        "sharpe": 0.46,
+        "pf": 1.3,
+        "closed_trades": 77,
+        "days": 471
+      },
+      "v3_1_rejected_9f_l2_3000": {
+        "mode": "QLIB_9F",
+        "ret_pct": -6.83,
+        "net_pnl_inr": -27318.22,
+        "max_dd_pct": 14.3,
+        "sharpe": -0.35,
+        "pf": 0.77,
+        "closed_trades": 57,
+        "days": 471
+      },
+      "v3_1_rejected_9f_l2_4000": {
+        "mode": "QLIB_9F",
+        "ret_pct": -7.32,
+        "net_pnl_inr": -29297.26,
+        "max_dd_pct": 14.77,
+        "sharpe": -0.38,
+        "pf": 0.76,
+        "closed_trades": 57,
+        "days": 471
+      },
+      "v3_1_rejected_9f_l2_6000": {
+        "mode": "QLIB_9F",
+        "ret_pct": -6.29,
+        "net_pnl_inr": -25162.71,
+        "max_dd_pct": 14.76,
+        "sharpe": -0.33,
+        "pf": 0.8,
+        "closed_trades": 57,
+        "days": 471
+      }
+    },
+    "post_sept_forward_2026": {
+      "ew_benchmark": {
+        "mode": "EW_BENCHMARK",
+        "ret_pct": 2.68,
+        "net_pnl_inr": 10732.76,
+        "max_dd_pct": 6.07,
+        "pf": 0.0,
+        "trades": 0,
+        "days": 37
+      },
+      "published_12_1_mom": {
+        "mode": "PUBLISHED_12_1_MOM",
+        "ret_pct": 8.11,
+        "net_pnl_inr": 32431.09,
+        "max_dd_pct": 1.72,
+        "sharpe": 5.61,
+        "pf": 0.0,
+        "closed_trades": 0,
+        "days": 37
+      },
+      "v3_0_5feat_l2_3000": {
+        "mode": "QLIB_5F",
+        "ret_pct": 6.08,
+        "net_pnl_inr": 24307.15,
+        "max_dd_pct": 1.39,
+        "sharpe": 5.36,
+        "pf": 0.0,
+        "closed_trades": 0,
+        "days": 37
+      },
+      "v3_1_5f_shrunk_l2_3000": {
+        "mode": "QLIB_5F_SHRUNK",
+        "ret_pct": 6.08,
+        "net_pnl_inr": 24307.15,
+        "max_dd_pct": 1.39,
+        "sharpe": 5.36,
+        "pf": 0.0,
+        "closed_trades": 0,
+        "days": 37
+      },
+      "v3_1_rejected_9f_l2_3000": {
+        "mode": "QLIB_9F",
+        "ret_pct": -0.66,
+        "net_pnl_inr": -2641.19,
+        "max_dd_pct": 1.93,
+        "sharpe": -0.68,
+        "pf": 0.0,
+        "closed_trades": 0,
+        "days": 37
+      },
+      "v3_1_rejected_9f_l2_4000": {
+        "mode": "QLIB_9F",
+        "ret_pct": -0.66,
+        "net_pnl_inr": -2641.19,
+        "max_dd_pct": 1.93,
+        "sharpe": -0.68,
+        "pf": 0.0,
+        "closed_trades": 0,
+        "days": 37
+      },
+      "v3_1_rejected_9f_l2_6000": {
+        "mode": "QLIB_9F",
+        "ret_pct": 1.9,
+        "net_pnl_inr": 7588.48,
+        "max_dd_pct": 1.29,
+        "sharpe": 2.73,
+        "pf": 0.0,
+        "closed_trades": 0,
+        "days": 37
+      }
+    },
+    "sample_val_rank_ic_2024": {
+      "v3_1_5f_shrunk_l2_3000": -0.0105,
+      "v3_1_rejected_9f_l2_3000": -0.003,
+      "v3_1_rejected_9f_l2_4000": -0.003,
+      "v3_1_rejected_9f_l2_6000": -0.0029
+    },
+    "sample_val_rank_ic_2026": {
+      "v3_1_5f_shrunk_l2_3000": 0.0128,
+      "v3_1_rejected_9f_l2_3000": -0.0115,
+      "v3_1_rejected_9f_l2_4000": -0.0113,
+      "v3_1_rejected_9f_l2_6000": -0.0108
+    }
+  },
+  "book2_audit": {
+    "oos_window": "2026-07-28 .. 2026-11-27",
+    "oos_sessions": 81,
+    "n_trials_logged": 7,
+    "strategies": {
+      "0ML_PDH_SWEEP_SHORT": {
+        "net_pnl_inr": -24559.97,
+        "ret_pct": -6.14,
+        "trades": 254,
+        "win_rate_pct": 47.2,
+        "pf": 0.81,
+        "max_dd_pct": 7.21
+      },
+      "QLIB_SOLO_2B_SHORT": {
+        "net_pnl_inr": -4640.41,
+        "ret_pct": -1.16,
+        "trades": 172,
+        "win_rate_pct": 50.6,
+        "pf": 0.95,
+        "max_dd_pct": 4.81
+      },
+      "V3_1_PLAYBOOK_2B_SHORT": {
+        "net_pnl_inr": -1282.63,
+        "ret_pct": -0.32,
+        "trades": 34,
+        "win_rate_pct": 55.9,
+        "pf": 0.92,
+        "max_dd_pct": 1.69
+      },
+      "V3_1_PLAYBOOK_2B_SYM": {
+        "net_pnl_inr": -1764.78,
+        "ret_pct": -0.44,
+        "trades": 44,
+        "win_rate_pct": 52.3,
+        "pf": 0.92,
+        "max_dd_pct": 1.95
+      },
+      "V3_1_PLAYBOOK_2A_ORB_RS": {
+        "net_pnl_inr": -1546.15,
+        "ret_pct": -0.39,
+        "trades": 5,
+        "win_rate_pct": 60.0,
+        "pf": 0.32,
+        "max_dd_pct": 0.54
+      },
+      "V3_1_COMBINED_2A_2B_SHORT": {
+        "net_pnl_inr": -2198.92,
+        "ret_pct": -0.55,
+        "trades": 39,
+        "win_rate_pct": 59.0,
+        "pf": 0.88,
+        "max_dd_pct": 1.69
+      }
+    },
+    "combined_playbook_breakdown": {
+      "SWEEP_REVERSAL": {
+        "trades": 34,
+        "win_rate_pct": 55.9,
+        "net_pnl_inr": -1282.63,
+        "pf": 0.92
+      },
+      "ORB30_RS_CONTINUATION": {
+        "trades": 5,
+        "win_rate_pct": 80.0,
+        "net_pnl_inr": -916.29,
+        "pf": 0.58
+      }
+    },
+    "matched_cohort_decomposition": {
+      "total_pdh_sweep_opportunities": 254,
+      "0ml_mean_pnl_inr": -96.69,
+      "qlib_solo_net_pnl_inr": -4640.41,
+      "v3_1_2b_short_net_pnl_inr": -1282.63,
+      "v3_1_2b_short_mean_pnl_inr": -37.72,
+      "abstained_cohort_mean_pnl_inr": -103.13,
+      "abstained_cohort_count": 233,
+      "legacy_incremental_lift_inr": 3357.78
+    }
+  }
+}

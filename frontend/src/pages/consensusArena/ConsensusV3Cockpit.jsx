@@ -771,6 +771,11 @@ export default function ConsensusV3Cockpit() {
                             <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[9px]">
                               F&amp;O
                             </span>
+                            {(s.playbook || s.trigger_type) && (
+                              <span className="ml-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[9px] font-sans">
+                                {s.playbook || s.trigger_type}
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-2.5">
                             <span
@@ -807,6 +812,13 @@ export default function ConsensusV3Cockpit() {
                           <td className="py-2.5 px-2.5 text-[11px] font-sans text-slate-600">
                             RSI {tel.rsi} • ADX {tel.adx} • ATR {tel.atr_pct}% • RVOL {tel.tod_rvol}x • R:R{' '}
                             {s.risk_reward_ratio} • {tel.finbert_badge}
+                            {typeof tel.sector_resid_pct === 'number' &&
+                              ` • SecResid ${formatNumber(tel.sector_resid_pct, { decimals: 2, signed: true, suffix: '%' })}`}
+                            {typeof tel.l5_obi === 'number' &&
+                              ` • L5 OBI ${formatNumber(tel.l5_obi, { decimals: 2, signed: true })}`}
+                            {typeof tel.fno_pcr === 'number' &&
+                              ` • PCR ${formatNumber(tel.fno_pcr, { decimals: 2 })}`}
+                            {tel.fno_buildup ? ` • ${tel.fno_buildup}` : ''}
                           </td>
                           <td className="py-2.5 px-2.5 font-sans">
                             {approved ? (
@@ -881,6 +893,14 @@ export default function ConsensusV3Cockpit() {
                         RSI {r.telemetry?.rsi} • ADX {r.telemetry?.adx} • ATR {r.telemetry?.atr_pct}% • 52w{' '}
                         {formatPercent((r.telemetry?.near_52w_ratio || 0) * 100)}
                         {r.telemetry?.finbert_badge ? ` • ${r.telemetry.finbert_badge}` : ''}
+                        {typeof r.telemetry?.overnight_vs_intraday_20d_pct === 'number' &&
+                          ` • ON-20d ${formatNumber(r.telemetry.overnight_vs_intraday_20d_pct, { decimals: 1, signed: true, suffix: '%' })}`}
+                        {typeof r.telemetry?.sector_resid_mom_6m_pct === 'number' &&
+                          ` • SecResid ${formatNumber(r.telemetry.sector_resid_mom_6m_pct, { decimals: 1, signed: true, suffix: '%' })}`}
+                        {typeof r.telemetry?.fip_smoothness_60d === 'number' &&
+                          ` • FIP ${formatNumber(r.telemetry.fip_smoothness_60d, { decimals: 2, signed: true })}`}
+                        {typeof r.telemetry?.fno_pcr === 'number' &&
+                          ` • PCR ${formatNumber(r.telemetry.fno_pcr, { decimals: 2 })}`}
                       </td>
                     </tr>
                   ))}
@@ -1183,6 +1203,66 @@ export default function ConsensusV3Cockpit() {
               </div>
             </div>
           </div>
+
+          {perfData?.v3_1_upgraded_benchmarks?.book1_audit && (
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900">
+                  4. V3.1 Multiplicity-Logged Lockbox &amp; Walk-Forward Audit (Latest DB through 2026-11-27)
+                </h3>
+                <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                  Trials Logged: Book 1 N={perfData.v3_1_upgraded_benchmarks.book1_audit.n_trials_logged} • Book 2 N=
+                  {perfData.v3_1_upgraded_benchmarks.book2_audit?.n_trials_logged ?? '—'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 font-mono">
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                  <div className="font-sans font-bold text-slate-800">
+                    Book 1 • {perfData.v3_1_upgraded_benchmarks.book1_audit.selected_champion} (471d Lockbox + 37d Fwd)
+                  </div>
+                  <div>
+                    Lockbox 5F Shrunk: {formatPercent(perfData.v3_1_upgraded_benchmarks.book1_audit.lockbox_2025_2026?.v3_1_5f_shrunk_l2_3000?.ret_pct)}{' '}
+                    ({formatSignedINR(perfData.v3_1_upgraded_benchmarks.book1_audit.lockbox_2025_2026?.v3_1_5f_shrunk_l2_3000?.net_pnl_inr)}{' '}
+                    • PF {perfData.v3_1_upgraded_benchmarks.book1_audit.lockbox_2025_2026?.v3_1_5f_shrunk_l2_3000?.pf})
+                  </div>
+                  <div>
+                    Post-Sept Fwd: {formatPercent(perfData.v3_1_upgraded_benchmarks.book1_audit.post_sept_forward_2026?.v3_1_5f_shrunk_l2_3000?.ret_pct)}{' '}
+                    vs EW {formatPercent(perfData.v3_1_upgraded_benchmarks.book1_audit.post_sept_forward_2026?.ew_benchmark?.ret_pct)} • Val IC{' '}
+                    {perfData.v3_1_upgraded_benchmarks.book1_audit.sample_val_rank_ic_2026?.v3_1_5f_shrunk_l2_3000}
+                  </div>
+                  <div className="text-slate-500">
+                    Rejected 9F Trials: {formatPercent(perfData.v3_1_upgraded_benchmarks.book1_audit.lockbox_2025_2026?.v3_1_rejected_9f_l2_3000?.ret_pct)}{' '}
+                    / {formatPercent(perfData.v3_1_upgraded_benchmarks.book1_audit.lockbox_2025_2026?.v3_1_rejected_9f_l2_4000?.ret_pct)}{' '}
+                    (strictly demoted OOS)
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                  <div className="font-sans font-bold text-slate-800">
+                    Book 2 • {perfData.v3_1_upgraded_benchmarks.book2_audit?.oos_window} (
+                    {perfData.v3_1_upgraded_benchmarks.book2_audit?.oos_sessions}d OOS)
+                  </div>
+                  <div>
+                    2B Short Consensus:{' '}
+                    {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.strategies?.V3_1_PLAYBOOK_2B_SHORT?.net_pnl_inr)}{' '}
+                    ({perfData.v3_1_upgraded_benchmarks.book2_audit?.strategies?.V3_1_PLAYBOOK_2B_SHORT?.trades} tr •{' '}
+                    {perfData.v3_1_upgraded_benchmarks.book2_audit?.strategies?.V3_1_PLAYBOOK_2B_SHORT?.win_rate_pct}% win)
+                  </div>
+                  <div>
+                    vs Qlib Solo:{' '}
+                    {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.strategies?.QLIB_SOLO_2B_SHORT?.net_pnl_inr)}{' '}
+                    • 0-ML:{' '}
+                    {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.strategies?.['0ML_PDH_SWEEP_SHORT']?.net_pnl_inr)}
+                  </div>
+                  <div className="text-emerald-700">
+                    Legacy Loss-Avoidance Lift:{' '}
+                    {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.legacy_incremental_lift_inr)}{' '}
+                    (Abstained mean{' '}
+                    {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.abstained_cohort_mean_pnl_inr)})
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1235,7 +1315,13 @@ export default function ConsensusV3Cockpit() {
               </div>
               <div>
                 <strong>Book 2 Legacy Gate:</strong>{' '}
-                <span className="font-mono text-emerald-700">
+                <span
+                  className={`font-mono ${
+                    diagData?.book2_legacy_incremental_value_gate?.status === 'ACTIVE_RETAINED'
+                      ? 'text-emerald-700'
+                      : 'text-amber-700'
+                  }`}
+                >
                   {diagData?.book2_legacy_incremental_value_gate?.status}
                 </span>{' '}
                 — {diagData?.book2_legacy_incremental_value_gate?.reason}
@@ -1246,6 +1332,34 @@ export default function ConsensusV3Cockpit() {
               <div>Qlib B2 SHA256: {diagData?.model_provenance?.qlib_book2_sha256 || '—'}</div>
               <div>Legacy B2 SHA256: {diagData?.model_provenance?.legacy_book2_sha256 || '—'}</div>
               <div>Legacy Qlib Inputs Used: {diagData?.model_provenance?.legacy_qlib_inputs_used ?? 0}</div>
+              {diagData?.v3_1_validation_provenance && (
+                <>
+                  <div className="pt-1 border-t border-slate-200 text-slate-700">
+                    B1 Validation: RankIC {diagData.v3_1_validation_provenance.qlib_book1_val_rank_ic ?? '—'} •{' '}
+                    {diagData.v3_1_validation_provenance.qlib_book1_ols_source || '—'} (Embargo{' '}
+                    {diagData.v3_1_validation_provenance.qlib_book1_embargo_days ?? 0}d)
+                  </div>
+                  <div className="text-slate-700">
+                    B2 Qlib Validation: RankIC {diagData.v3_1_validation_provenance.qlib_book2_val_rank_ic ?? '—'} •{' '}
+                    {diagData.v3_1_validation_provenance.qlib_book2_ols_source || '—'}
+                  </div>
+                  <div className="text-slate-700">
+                    Legacy PAV: {diagData.v3_1_validation_provenance.legacy_book2_pav_source || '—'} • Val Brier{' '}
+                    {diagData.v3_1_validation_provenance.legacy_book2_val_brier ?? '—'}
+                  </div>
+                  <div className="text-slate-700">
+                    Playbook Flags: ORB30_RS=
+                    {String(diagData.v3_1_validation_provenance.enable_orb30_rs_continuation ?? false)} • PDL_LONG=
+                    {String(diagData.v3_1_validation_provenance.enable_regime_gated_pdl_long ?? false)} • Trials B1=
+                    {diagData.v3_1_validation_provenance.book1_n_trials_logged ?? '—'} / B2=
+                    {diagData.v3_1_validation_provenance.book2_n_trials_logged ?? '—'}
+                  </div>
+                  <div className="text-slate-600">
+                    Legacy Split Counts:{' '}
+                    {JSON.stringify(diagData.v3_1_validation_provenance.legacy_feature_split_counts || {})}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>

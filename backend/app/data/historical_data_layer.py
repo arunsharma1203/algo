@@ -2,7 +2,7 @@ import os
 import sqlite3
 import logging
 import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional
 import pandas as pd
 import ta
@@ -14,7 +14,12 @@ logger = logging.getLogger(__name__)
 # Global in-memory cache for point-in-time technical features
 _FEATURE_CACHE: Dict[str, pd.DataFrame] = {}
 
-from app.data.database import get_db_path, get_connection, get_readonly_connection, is_canonical_path
+from app.data.database import get_db_path, get_connection, get_readonly_connection, is_canonical_path, is_testing_environment
+
+
+def _now_ist_naive() -> datetime:
+    """Returns current IST wall-clock datetime (timezone-naive) safely on any host TZ."""
+    return (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).replace(tzinfo=None)
 
 class HistoricalDataLayer:
     """
@@ -120,7 +125,18 @@ class HistoricalDataLayer:
         conn = sqlite3.connect(db_path, timeout=30.0)
 
         try:
-            cur = conn.execute("SELECT MIN(date), MAX(date), COUNT(*) FROM ohlcv WHERE ticker = ? AND (timeframe = '1d' OR timeframe IS NULL)", (clean_ticker,))
+            today_ist = _now_ist_naive()
+            completed_cutoff_date = (
+                today_ist.strftime('%Y-%m-%d')
+                if today_ist.strftime('%H:%M') >= '15:35'
+                else (today_ist - timedelta(days=1)).strftime('%Y-%m-%d')
+            )
+
+            cur = conn.execute(
+                "SELECT MIN(date), MAX(date), COUNT(*) FROM ohlcv "
+                "WHERE ticker = ? AND (timeframe = '1d' OR timeframe IS NULL) AND date >= '1990-01-01'",
+                (clean_ticker,),
+            )
             row = cur.fetchone()
             min_date, max_date, count = (row[0], row[1], row[2]) if row else (None, None, 0)
 
@@ -154,21 +170,39 @@ class HistoricalDataLayer:
                     "error": "Provider returned empty dataset"
                 }
 
-            # Normalize columns
-            if isinstance(raw_df.columns, pd.MultiIndex):
-                raw_df.columns = [col[0].lower() if isinstance(col, tuple) else str(col).lower() for col in raw_df.columns]
+            # Normalize columns carefully: preserve datetime/date column without turning RangeIndex into 1970-01-01!
+            raw_work = raw_df.copy()
+            if isinstance(raw_work.columns, pd.MultiIndex):
+                raw_work.columns = [col[0].lower() if isinstance(col, tuple) else str(col).lower() for col in raw_work.columns]
             else:
-                raw_df.columns = [str(c).lower() for c in raw_df.columns]
+                raw_work.columns = [str(c).lower() for c in raw_work.columns]
 
-            raw_df = raw_df.rename(columns={'open': 'open', 'high': 'high', 'low': 'low', 'close': 'close', 'volume': 'volume'})
-            
-            # Reset index to extract date
-            raw_df = raw_df.reset_index()
-            date_col = raw_df.columns[0]
-            raw_df['date'] = pd.to_datetime(raw_df[date_col]).dt.strftime('%Y-%m-%d')
+            raw_work = raw_work.rename(columns={'open': 'open', 'high': 'high', 'low': 'low', 'close': 'close', 'volume': 'volume'})
+
+            if 'datetime' in raw_work.columns:
+                dt_series = pd.to_datetime(raw_work['datetime'], errors='coerce')
+            elif 'date' in raw_work.columns:
+                dt_series = pd.to_datetime(raw_work['date'], errors='coerce')
+            elif not isinstance(raw_work.index, pd.RangeIndex):
+                dt_series = pd.to_datetime(raw_work.index, errors='coerce')
+            else:
+                dt_series = pd.Series(pd.NaT, index=raw_work.index)
+
+            raw_work = raw_work.copy()
+            raw_work['date'] = dt_series.dt.strftime('%Y-%m-%d')
+            raw_work = raw_work.dropna(subset=['date'])
+            raw_work = raw_work[(raw_work['date'] >= '1990-01-01') & (raw_work['date'] <= completed_cutoff_date)]
 
             # Clean and validate
-            raw_df = raw_df[['date', 'open', 'high', 'low', 'close', 'volume']].dropna(subset=['open', 'high', 'low', 'close'])
+            raw_df = raw_work[['date', 'open', 'high', 'low', 'close', 'volume']].dropna(subset=['open', 'high', 'low', 'close']).copy()
+            raw_df = raw_df[(raw_df['open'] > 0) & (raw_df['close'] > 0)].drop_duplicates(subset=['date'])
+            if raw_df.empty:
+                return {
+                    "ticker": clean_ticker,
+                    "status": "NO_COMPLETED_BARS",
+                    "rows_synced": 0,
+                    "total_rows": count or 0,
+                }
             raw_df['ticker'] = clean_ticker
             raw_df['source'] = 'upstox'
             raw_df['hoard_timestamp'] = datetime.now().isoformat()
@@ -442,6 +476,20 @@ class HistoricalDataLayer:
             time_mod.sleep(0.2)
 
         end_time = datetime.now()
+        rollup_summary = None
+        try:
+            rollup_summary = cls.rollup_completed_sessions_from_15m()
+            if rollup_summary and (rollup_summary.get("rows_inserted", 0) > 0 or rollup_summary.get("corrupt_rows_deleted", 0) > 0):
+                rows_synced_total += int(rollup_summary.get("rows_inserted", 0))
+        except Exception as ru_err:
+            logger.warning(f"[HistoricalDataLayer] Post-sync 15m->1d EOD rollup note: {ru_err}")
+
+        try:
+            from app.qlib_engine.india_data_adapter import IndiaMarketDataAdapter
+            IndiaMarketDataAdapter().sync_daily_universe()
+        except Exception as q_sync_err:
+            logger.debug(f"[HistoricalDataLayer] Qlib daily sync note: {q_sync_err}")
+
         success_count = len(successful_tickers)
         failure_count = len(failed_tickers)
         coverage_pct = round((success_count / total_requested * 100.0), 2) if total_requested > 0 else 0.0
@@ -457,7 +505,8 @@ class HistoricalDataLayer:
                 "failure_count": failure_count,
                 "coverage_percent": coverage_pct,
                 "total_rows_synced": rows_synced_total,
-                "failed_tickers": failed_tickers
+                "failed_tickers": failed_tickers,
+                "rollup_15m_to_1d": rollup_summary,
             }
         )
 
@@ -468,10 +517,132 @@ class HistoricalDataLayer:
             "failure_count": failure_count,
             "coverage_percent": coverage_pct,
             "total_rows_synced": rows_synced_total,
+            "rollup_15m_to_1d": rollup_summary,
             "start_date": start_time.isoformat(),
             "end_date": end_time.isoformat(),
             "source": "upstox",
             "timestamp": end_time.isoformat(),
             "failed_tickers": failed_tickers
         }
+
+    @classmethod
+    def rollup_completed_sessions_from_15m(
+        cls,
+        db_path: Optional[str] = None,
+        min_bars_per_session: int = 20,
+        now_dt: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Purges corrupt pre-1990 (e.g. 1970-01-01) daily rows and causally synthesizes missing
+        completed EOD `1d` bars strictly from complete `15m` market sessions (`>= min_bars_per_session`,
+        `first_hm <= 09:45`, `last_hm >= 15:00`, date <= max_completed_date).
+        Uses `INSERT OR IGNORE` so authoritative historical `1d` bars are never overwritten.
+        """
+        target_db = db_path if db_path is not None else get_db_path()
+        if db_path is None and is_testing_environment():
+            target_db = get_db_path()
+
+        ref_now = now_dt if now_dt is not None else _now_ist_naive()
+        if ref_now.strftime("%H:%M") >= "15:35":
+            max_completed_date = ref_now.strftime("%Y-%m-%d")
+        else:
+            max_completed_date = (ref_now - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        conn = sqlite3.connect(target_db, timeout=30.0)
+        try:
+            conn.execute("PRAGMA busy_timeout = 15000;")
+            conn.execute("PRAGMA journal_mode = WAL;")
+
+            cur_del = conn.execute(
+                "DELETE FROM ohlcv WHERE (timeframe = '1d' OR timeframe IS NULL) AND date < '1990-01-01'"
+            )
+            corrupt_deleted = int(cur_del.rowcount or 0)
+
+            rows_15m = conn.execute(
+                """
+                SELECT ticker, date, open, high, low, close, volume
+                FROM ohlcv
+                WHERE timeframe = '15m'
+                  AND date >= '2026-09-20'
+                  AND substr(date, 1, 10) <= ?
+                  AND (ticker LIKE '%.NS' OR ticker LIKE '%.BO' OR ticker IN ('^NSEI', '^INDIAVIX'))
+                ORDER BY ticker ASC, date ASC
+                """,
+                (max_completed_date,),
+            ).fetchall()
+
+            existing_1d = set(
+                (r[0], r[1][:10])
+                for r in conn.execute(
+                    "SELECT ticker, date FROM ohlcv WHERE (timeframe = '1d' OR timeframe IS NULL) AND date >= '2026-09-20'"
+                ).fetchall()
+            )
+
+            groups: Dict[tuple, List[tuple]] = {}
+            for ticker, dt_s, op, hi, lo, cl, vol in rows_15m:
+                if not dt_s or len(str(dt_s)) < 16:
+                    continue
+                if any(x is None or float(x) <= 0.0 for x in (op, hi, lo, cl)):
+                    continue
+                d_day = str(dt_s)[:10]
+                if (ticker, d_day) in existing_1d:
+                    continue
+                groups.setdefault((ticker, d_day), []).append(
+                    (str(dt_s)[11:16], float(op), float(hi), float(lo), float(cl), float(vol or 0.0))
+                )
+
+            now_iso = datetime.now().isoformat()
+            to_insert = []
+            updated_tickers = set()
+            for (ticker, d_day), bars in groups.items():
+                if len(bars) < min_bars_per_session:
+                    continue
+                first_hm = bars[0][0]
+                last_hm = bars[-1][0]
+                if first_hm > "09:45" or last_hm < "15:00":
+                    continue
+                sess_open = bars[0][1]
+                sess_high = max(b[2] for b in bars)
+                sess_low = min(b[3] for b in bars)
+                sess_close = bars[-1][4]
+                sess_vol = int(round(sum(max(0.0, b[5]) for b in bars)))
+                if sess_open <= 0 or sess_close <= 0 or sess_high < sess_low:
+                    continue
+                to_insert.append((
+                    ticker, d_day, sess_open, sess_high, sess_low, sess_close,
+                    sess_vol, "upstox_15m_eod_rollup", now_iso, "1d"
+                ))
+                updated_tickers.add(ticker)
+
+            rows_inserted = 0
+            if to_insert:
+                cur_ins = conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO ohlcv
+                        (ticker, date, open, high, low, close, volume, source, hoard_timestamp, timeframe)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    to_insert,
+                )
+                rows_inserted = int(cur_ins.rowcount or len(to_insert))
+
+            conn.commit()
+
+            for tk in updated_tickers:
+                _FEATURE_CACHE.pop(f"{tk}_1d", None)
+
+            max_1d_after = conn.execute(
+                "SELECT MAX(date) FROM ohlcv WHERE timeframe = '1d' AND date >= '1990-01-01'"
+            ).fetchone()[0]
+
+            return {
+                "status": "OK",
+                "max_completed_date": max_completed_date,
+                "corrupt_rows_deleted": corrupt_deleted,
+                "rows_inserted": rows_inserted,
+                "tickers_updated": len(updated_tickers),
+                "max_1d_date": max_1d_after,
+            }
+        finally:
+            conn.close()
 

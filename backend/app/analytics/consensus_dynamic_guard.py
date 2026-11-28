@@ -41,9 +41,9 @@ class ConsensusDynamicGuard:
     - Executes defensive early exit if the trade thesis has completely broken down while underwater.
     """
 
-    # Monotonic ratchet parameters
-    PROFIT_LOCK_THRESHOLD_PCT: float = 0.70  # Lock breakeven when position reaches +0.70% profit
-    BREAKEVEN_LOCK_SPREAD_PCT: float = 0.10  # Breakeven buffer (+0.10% beyond entry)
+    # Monotonic ratchet parameters (fee-compensated so ECONOMIC_BREAKEVEN is net-positive after Upstox MIS costs)
+    PROFIT_LOCK_THRESHOLD_PCT: float = 1.10  # Lock fee-compensated breakeven at +1.10% favorable excursion
+    BREAKEVEN_LOCK_SPREAD_PCT: float = 0.35  # Breakeven buffer (+0.35% beyond entry covers MIS round-trip friction)
     THREAT_TIGHTEN_THRESHOLD: float = 40.0   # Threat score >= 40 triggers 50% risk cut
     THREAT_DEFENSIVE_EXIT_THRESHOLD: float = 75.0  # Threat score >= 75 triggers early exit if in loss
 
@@ -166,7 +166,7 @@ class ConsensusDynamicGuard:
             }
 
         # ── ACTION 2: PROFIT-LOCK RATCHET (Favorable Movement) ──────────
-        # When position reaches +0.70%, ratchet stop-loss to Breakeven + 0.10%
+        # When position reaches +1.10%, ratchet stop-loss to Breakeven + 0.35% (fee-compensated)
         if unrealized_pnl_pct >= cls.PROFIT_LOCK_THRESHOLD_PCT:
             if is_long:
                 be_sl = round(entry_price * (1.0 + (cls.BREAKEVEN_LOCK_SPREAD_PCT / 100.0)), 2)
@@ -520,7 +520,7 @@ class ConsensusDynamicGuard:
     ) -> str:
         arrow = "🟢 BUY" if direction.upper() in ("BUY", "BULLISH") else "🔴 SHORT/SELL"
         header = "🛡️ <b>CONSENSUS ARENA: DYNAMIC SL TIGHTENED</b>" if action == "TIGHTEN_SL" else "🎯 <b>CONSENSUS ARENA: PROFIT-LOCK RATCHET</b>"
-        action_desc = "Risk Compressed by 50%" if action == "TIGHTEN_SL" else "Locked at Breakeven +0.10%"
+        action_desc = "Risk Compressed by 50%" if action == "TIGHTEN_SL" else f"Locked at Breakeven +{cls.BREAKEVEN_LOCK_SPREAD_PCT:.2f}% (Net-Positive)"
         reasons_text = "\n".join([f"• <i>{r}</i>" for r in reasons[:3]])
 
         return (

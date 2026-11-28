@@ -655,22 +655,25 @@ class ConsensusScanner:
             legacy_solo: List[Dict[str, Any]] = []
             shadow_candidates_to_log: List[Dict[str, Any]] = []
 
-            # ── REAL-TIME PRICE ANCHOR ─────────────────────────────────────────────────
-            # Fetch ONE bulk Upstox LTP for every qualified symbol that appeared in either
-            # engine. This replaces stale Qlib binary-file prices (which can lag 4+ hours)
-            # and any stale Legacy candle closes with sub-second Upstox REAL_TIME quotes.
-            # Rate limit: get_bulk_live_quotes_with_meta() enforces upstox_limiter internally;
-            # one call per scan batch (up to 500 symbols/call) — well within Upstox limits.
-            # Falls back gracefully: if Upstox unavailable, returns empty dict → engines'
-            # own prices are used unchanged (fail-open, candle close preserved).
+            # ── REAL-TIME PRICE ANCHOR, L5 MICROSTRUCTURE & F&O CONTEXT ─────────────────
             _fresh_ltp_cache: Dict[str, float] = {}
             _fresh_vwap_cache: Dict[str, float] = {}
             _fresh_open_cache: Dict[str, float] = {}
+            _fresh_micro_cache: Dict[str, Dict[str, Any]] = {}
+            _fno_universe_set: set = set()
+            _fno_cache_map: Dict[str, Dict[str, Any]] = {}
             _sector_leaderboard: Dict[str, Any] = {}
 
             try:
                 from app.data.upstox_provider import fetch_upstox_bulk_quotes
                 from app.analytics.sector_engine import SectorEngine
+                from app.data.upstox_stream_service import get_stream_service
+
+                stream_svc = get_stream_service()
+                for s in all_symbols:
+                    ms = stream_svc.get_live_microstructure(s)
+                    if ms:
+                        _fresh_micro_cache[s] = ms
 
                 _all_tickers = [
                     (qlib_map.get(s) or legacy_map.get(s) or {}).get("ticker") or f"{s}.NS"
@@ -690,16 +693,39 @@ class ConsensusScanner:
                         if _q.get("open") and float(_q["open"]) > 0:
                             _fresh_open_cache[_sym] = float(_q["open"])
                             _fresh_open_cache[_clean_k] = float(_q["open"])
+                        if _q.get("has_l1_depth") and _clean_k not in _fresh_micro_cache:
+                            _fresh_micro_cache[_clean_k] = {
+                                "obi_l5": _q.get("obi_l5"),
+                                "spread_bps": _q.get("spread_bps"),
+                                "microprice": _q.get("microprice"),
+                                "is_crossed_book": _q.get("is_crossed_book"),
+                                "has_l1_depth": _q.get("has_l1_depth"),
+                                "source": "UPSTOX_REST_L5",
+                            }
 
                     logger.info(
                         f"[{scan_id}] Upstox bulk quotes: {len(_fresh_ltp_cache)}/{len(_all_tickers)} "
-                        f"REAL_TIME prices, VWAP & Open cached"
+                        f"REAL_TIME prices, VWAP, Open & L5 Depth cached"
                     )
 
                 if strat_upper == "INTRADAY":
                     _sector_leaderboard = SectorEngine.get_sector_leaderboard()
             except Exception as _ltp_err:
                 logger.warning(f"[{scan_id}] Bulk quote/sector fetch note (non-fatal, using engine prices): {_ltp_err}")
+
+            try:
+                _conn_fno = sqlite3.connect(get_db_path(), timeout=8.0)
+                if conn_tbl := _conn_fno.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_universe_cache'").fetchone():
+                    _fno_universe_set = {str(r[0]).strip().upper() for r in _conn_fno.execute("SELECT symbol FROM fno_universe_cache").fetchall() if r[0]}
+                if _conn_fno.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_option_chain_cache'").fetchone():
+                    for r_fno in _conn_fno.execute("SELECT symbol, pcr, bias, buildup, max_pain FROM fno_option_chain_cache").fetchall():
+                        if r_fno[0]:
+                            _fno_cache_map[str(r_fno[0]).strip().upper()] = {
+                                "pcr": r_fno[1], "bias": r_fno[2], "buildup": r_fno[3], "max_pain": r_fno[4]
+                            }
+                _conn_fno.close()
+            except Exception:
+                pass
             # ──────────────────────────────────────────────────────────────────────────
 
             for sym in all_symbols:
@@ -822,12 +848,18 @@ class ConsensusScanner:
                         reward = abs(blended_tp - blended_entry) if blended_tp else 2.0
                         rr_ratio = round(reward / risk, 2) if risk > 0 else 2.0
 
-                        # Precision Gating for Intraday:
-                        # 1. Statistical Conviction Floor (>= 50.0% directional edge)
-                        MIN_CONVICTION_FLOOR = 50.0
-                        conviction_ok = (composite_score >= MIN_CONVICTION_FLOOR) if strat_upper == "INTRADAY" else True
+                        # Precision Gating for both INTRADAY and SWING:
+                        # 1. Statistical Conviction Floor
+                        MIN_CONVICTION_FLOOR = 50.0 if strat_upper == "INTRADAY" else 52.0
+                        conviction_ok = composite_score >= MIN_CONVICTION_FLOOR
 
-                        # 2. Sector Momentum Alignment Gate
+                        # 2. F&O Short Eligibility Check for INTRADAY SELL (prevents cash illiquid shorts)
+                        fno_short_ok = True
+                        if strat_upper == "INTRADAY" and q_dir == "SELL" and _fno_universe_set:
+                            if sym not in _fno_universe_set:
+                                fno_short_ok = False
+
+                        # 3. Sector Momentum Alignment Gate
                         sec_ok, sec_reason, sec_telem = (True, "Sector aligned", {})
                         if strat_upper == "INTRADAY":
                             from app.analytics.sector_engine import SectorEngine
@@ -877,15 +909,15 @@ class ConsensusScanner:
                                         vwap_ok = False
                                         vwap_reason = f"Entry ₹{blended_entry:.2f} > Open +1.50% (₹{live_open:.2f})"
 
-                        # 4. NIFTY 50 Intraday Macro Guard Gate
+                        # 4. NIFTY 50 Macro Guard Gate (INTRADAY & SWING)
                         macro_ok = True
                         macro_reason = "Macro index aligned"
-                        if strat_upper == "INTRADAY" and macro_info:
+                        if macro_info:
                             try:
                                 from app.analytics.macro_engine import is_direction_permitted
                                 macro_ok, macro_reason = is_direction_permitted(
                                     direction=q_dir,
-                                    trade_type="INTRADAY",
+                                    trade_type=strat_upper,
                                     macro_state=macro_info
                                 )
                             except Exception as me:
@@ -913,10 +945,12 @@ class ConsensusScanner:
                                 target_runway_ok = False
                                 runway_reason = f"Price ₹{check_px:.2f} already breached stop loss ₹{blended_sl:.2f}"
 
-                        is_actionable = bool(conviction_ok and sec_ok and vwap_ok and macro_ok and target_runway_ok)
+                        is_actionable = bool(conviction_ok and fno_short_ok and sec_ok and vwap_ok and macro_ok and target_runway_ok)
                         precision_reasons = []
                         if not conviction_ok:
                             precision_reasons.append(f"Low Conviction ({composite_score:.1f}% < {MIN_CONVICTION_FLOOR}%)")
+                        if not fno_short_ok:
+                            precision_reasons.append("NON_FNO_SHORT_BLOCKED")
                         if not sec_ok:
                             precision_reasons.append(sec_reason)
                         if not vwap_ok:
@@ -927,6 +961,9 @@ class ConsensusScanner:
                             precision_reasons.append(runway_reason)
 
                         precision_status = "QUALIFIED" if is_actionable else f"BLOCKED: {', '.join(precision_reasons)}"
+
+                        micro_telem = _fresh_micro_cache.get(sym) or {}
+                        fno_telem = _fno_cache_map.get(sym) or {}
 
                         # Evaluate Step 2 Institutional Anchor Quant Filters for Timed Scans
                         timed_anchor_eval = cls.evaluate_timed_anchor_filter(
@@ -967,6 +1004,10 @@ class ConsensusScanner:
                             "sector": sec_telem.get("sector"),
                             "sector_pct_from_open": sec_telem.get("sector_pct_from_open"),
                             "sector_trend": sec_telem.get("sector_trend"),
+                            "l5_obi": micro_telem.get("obi_l5"),
+                            "l1_spread_bps": micro_telem.get("spread_bps"),
+                            "fno_pcr": fno_telem.get("pcr"),
+                            "fno_buildup": fno_telem.get("buildup"),
                             "qlib_metrics": {
                                 "direction": q_dir,
                                 "score": q_score_pct,
@@ -1067,7 +1108,7 @@ class ConsensusScanner:
                 elif has_qlib:
                     q = qlib_map[sym]
                     q_dir = normalize_direction(q.get("direction"))
-                    q_score = float(q.get("score") or q.get("recommendation_score") or 0.0)
+                    q_score = float(q.get("confidence") or q.get("calibrated_probability") or q.get("score") or q.get("recommendation_score") or 0.0)
                     q_score_pct = round(q_score * 100.0, 1) if abs(q_score) <= 1.0 else round(q_score, 1)
                     orig_q_entry = float(q.get("entry_price") or q.get("entry") or 0.0)
                     q_entry = orig_q_entry

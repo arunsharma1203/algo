@@ -22,7 +22,7 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.analytics.consensus_v3.baseline_engine import load_fno_eligible_set
+from app.analytics.consensus_v3.baseline_engine import load_fno_eligible_set, resolve_fno_sector
 from app.analytics.consensus_v3.math_and_costs import (
     cs_zscore,
     fit_ols_1d,
@@ -55,7 +55,30 @@ QLIB_BOOK2_FEATURES = [
     "Z_CLV_CENTERED",
     "Z_SIGNED_LOG_RVOL",
     "Z_ADR",
+    "Z_SECTOR_RESID",
 ]
+
+
+def _spearman_rank_ic(preds: List[float], targets: List[float]) -> float:
+    n = len(preds)
+    if n < 10:
+        return 0.0
+    rx = sorted(range(n), key=lambda i: preds[i])
+    ry = sorted(range(n), key=lambda i: targets[i])
+    ranks_x = [0.0] * n
+    ranks_y = [0.0] * n
+    for r, idx in enumerate(rx):
+        ranks_x[idx] = float(r)
+    for r, idx in enumerate(ry):
+        ranks_y[idx] = float(r)
+    mx = sum(ranks_x) / n
+    my = sum(ranks_y) / n
+    num = sum((ranks_x[i] - mx) * (ranks_y[i] - my) for i in range(n))
+    dx = math.sqrt(sum((ranks_x[i] - mx) ** 2 for i in range(n)))
+    dy = math.sqrt(sum((ranks_y[i] - my) ** 2 for i in range(n)))
+    if dx <= 1e-12 or dy <= 1e-12:
+        return 0.0
+    return round(num / (dx * dy), 4)
 
 
 class QlibHorizonForecaster:
@@ -103,36 +126,67 @@ class QlibHorizonForecaster:
                 json.dump(b2, f2, indent=2)
         return {"book1": b1, "book2": b2}
 
-    def fit_book1_20d_causal(self, conn: sqlite3.Connection, max_train_date: Optional[str] = None) -> Dict[str, Any]:
+    def fit_book1_20d_causal(
+        self,
+        conn: sqlite3.Connection,
+        max_train_date: Optional[str] = None,
+        l2_penalty: float = 3000.0,
+    ) -> Dict[str, Any]:
         """
         Fits Book 1 `20`-day residual return forecaster strictly with `label_end_date < cutoff_date`
-        (zero forward leakage across the 20-trading-day label horizon!).
+        (zero forward leakage across the 20-trading-day label horizon!), using a chronological
+        80% Inner-Train -> 22-Trading-Day Embargo -> 20% Held-Out Validation split for Bayesian-shrunk
+        OLS calibration and final Ridge fit across all horizon-purged pre-cutoff samples.
         """
         fno_set = load_fno_eligible_set(conn)
         cutoff = max_train_date or "2026-09-23"
-        raw_1d: Dict[str, Dict[str, Tuple[float, float, float, float]]] = defaultdict(dict)
-        for sym, dt_s, bo, bh, bl, bc in conn.execute(
-            "SELECT ticker, date, open, high, low, close FROM ohlcv WHERE timeframe='1d' AND date >= '2018-01-01' AND date <= ? ORDER BY ticker, date ASC",
+        raw_1d: Dict[str, Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
+        for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(
+            "SELECT ticker, date, open, high, low, close, volume FROM ohlcv "
+            "WHERE timeframe='1d' AND date >= '2018-01-01' AND date <= ? ORDER BY ticker, date ASC",
             (f"{cutoff} 23:59:59",),
         ):
+            d_s = str(dt_s)[:10]
+            if d_s < "1990-01-01":
+                continue
             if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
-                raw_1d[sym][str(dt_s)[:10]] = (float(bo), float(bh), float(bl), float(bc))
+                raw_1d[sym][d_s] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
+
+        # Stitch any completed post-2026-09-24 15m sessions <= cutoff if not already in 1d
+        if cutoff >= "2026-09-24":
+            by_td_stitch: Dict[Tuple[str, str], List[Tuple[float, float, float, float, float]]] = defaultdict(list)
+            for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(
+                "SELECT ticker, date, open, high, low, close, volume FROM ohlcv "
+                "WHERE timeframe='15m' AND date >= '2026-09-24' AND substr(date,1,10) <= ? ORDER BY ticker, date ASC",
+                (cutoff,),
+            ):
+                if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
+                    by_td_stitch[(sym, str(dt_s)[:10])].append((float(bo), float(bh), float(bl), float(bc), float(bv or 0.0)))
+            for (sym, d_s), bls in by_td_stitch.items():
+                if d_s not in raw_1d[sym] and len(bls) >= 15:
+                    raw_1d[sym][d_s] = (
+                        bls[0][0],
+                        max(x[1] for x in bls),
+                        min(x[2] for x in bls),
+                        bls[-1][3],
+                        sum(x[4] for x in bls),
+                    )
 
         dcnt: Dict[str, int] = defaultdict(int)
-        for sym, dm in raw_1d.items():
+        for dm in raw_1d.values():
             for d_s in dm:
                 dcnt[d_s] += 1
         vdays = sorted(d for d, c in dcnt.items() if c >= 80)
         d2i = {d: i for i, d in enumerate(vdays)}
 
-        feat_by_di: Dict[int, List[Dict[str, float]]] = defaultdict(list)
+        feat_by_di: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
         for sym, dm in raw_1d.items():
             sl = []
             seg = 0
             for d_s in sorted(dm.keys()):
                 if d_s not in d2i:
                     continue
-                bo, bh, bl, bc = dm[d_s]
+                bo, bh, bl, bc, _ = dm[d_s]
                 isp = bool(sl and (bo / sl[-1]["c"] > 1.40 or bo / sl[-1]["c"] < 0.65 or bc / sl[-1]["c"] > 1.45 or bc / sl[-1]["c"] < 0.60))
                 if isp:
                     seg = len(sl)
@@ -143,7 +197,7 @@ class QlibHorizonForecaster:
                 r = sl[k]
                 if r["segl"] < 255 or any(sl[j]["sp"] for j in range(k + 1, k + 22)):
                     continue
-                # Enforce strict horizon purge: `k + 21` is strictly inside `<= cutoff`!
+                # Enforce strict horizon purge: `k + 21` open is strictly `<= cutoff`!
                 m12_1 = (sl[k - 20]["c"] / sl[k - 252]["c"] - 1.0) * 100.0
                 m6_1 = (sl[k - 20]["c"] / sl[k - 126]["c"] - 1.0) * 100.0
                 r20 = (r["c"] / sl[k - 20]["c"] - 1.0) * 100.0
@@ -160,8 +214,7 @@ class QlibHorizonForecaster:
                     "f20_pct": f20_pct,
                 })
 
-        Xq: List[List[float]] = []
-        yq: List[float] = []
+        by_di_rows: Dict[int, List[Tuple[List[float], float, float]]] = {}
         for di in sorted(feat_by_di.keys()):
             grp = feat_by_di[di]
             if len(grp) < 40:
@@ -172,33 +225,94 @@ class QlibHorizonForecaster:
             z3 = cs_zscore([x["sh12_1"] for x in grp])
             z4 = cs_zscore([x["n52"] for x in grp])
             z5 = cs_zscore([x["pb20"] for x in grp])
-            for i, x in enumerate(grp):
-                Xq.append([1.0, z1[i], z2[i], z3[i], z4[i], z5[i]])
-                yq.append(x["f20_pct"] - mf)
+            by_di_rows[di] = [
+                ([1.0, z1[i], z2[i], z3[i], z4[i], z5[i]], x["f20_pct"] - mf, x["f20_pct"])
+                for i, x in enumerate(grp)
+            ]
 
-        weights = solve_ridge(Xq, yq, l2=3000.0) if Xq else [0.0, 0.35, 0.25, 0.35, 0.30, 0.15]
-        raw_preds = [sum(w * v for w, v in zip(weights, row)) for row in Xq]
-        ols_a, ols_b = fit_ols_1d(raw_preds, yq) if Xq else (0.0, 1.0)
+        sorted_dis = sorted(by_di_rows.keys())
+        embargo_days = 22
+        if len(sorted_dis) >= 60:
+            split_idx = int(0.80 * len(sorted_dis))
+            tr_end_di = sorted_dis[split_idx - 1]
+            tr_dis = sorted_dis[:split_idx]
+            val_dis = [d for d in sorted_dis[split_idx:] if d >= tr_end_di + embargo_days]
+        else:
+            tr_dis = sorted_dis
+            val_dis = []
+
+        X_tr = [row[0] for d in tr_dis for row in by_di_rows[d]]
+        y_tr = [row[1] for d in tr_dis for row in by_di_rows[d]]
+        X_val = [row[0] for d in val_dis for row in by_di_rows[d]]
+        y_val = [row[1] for d in val_dis for row in by_di_rows[d]]
+        X_all = [row[0] for d in sorted_dis for row in by_di_rows[d]]
+        y_all = [row[1] for d in sorted_dis for row in by_di_rows[d]]
+        raw_all_gross = [row[2] for d in sorted_dis for row in by_di_rows[d]]
+
+        # Chronological Inner-Train -> 22d Embargo -> Held-Out Validation OLS shrinkage
+        w_inner = solve_ridge(X_tr, y_tr, l2=l2_penalty) if X_tr else [0.0, 0.35, 0.25, 0.35, 0.30, 0.15]
+        if len(X_val) >= 50:
+            val_raw_preds = [sum(w * v for w, v in zip(w_inner, r)) for r in X_val]
+            _, ols_b_val = fit_ols_1d(val_raw_preds, y_val)
+            ols_a = 0.0
+            ols_b = max(0.35, min(1.50, 0.5 * max(0.0, ols_b_val) + 0.5 * 1.0))
+            val_rank_ic = _spearman_rank_ic(val_raw_preds, y_val)
+            calib_source = "HELD_OUT_VALIDATION_22D_EMBARGO_SHRUNK"
+        elif X_tr:
+            tr_raw_preds = [sum(w * v for w, v in zip(w_inner, r)) for r in X_tr]
+            _, ols_b_tr = fit_ols_1d(tr_raw_preds, y_tr)
+            ols_a = 0.0
+            ols_b = max(0.35, min(1.50, 0.5 * max(0.0, ols_b_tr) + 0.5 * 1.0))
+            val_rank_ic = _spearman_rank_ic(tr_raw_preds, y_tr)
+            calib_source = "IN_SAMPLE_FALLBACK_SMALL_DB"
+        else:
+            ols_a, ols_b, val_rank_ic, calib_source = 0.0, 1.0, 0.0, "DEFAULT_FALLBACK"
+
+        # Final causal weights across all horizon-purged pre-cutoff samples
+        weights = (
+            solve_ridge(X_all, y_all, l2=l2_penalty)
+            if X_all
+            else [0.0, 0.35, 0.25, 0.35, 0.30, 0.15]
+        )
+
+        mean_tr_drift_bps = (
+            max(0.0, min(60.0, round((sum(raw_all_gross) / len(raw_all_gross)) * 100.0, 2)))
+            if raw_all_gross
+            else 35.0
+        )
 
         core = {
-            "model_id": "qlib_v3_book1_20d_cs_ridge",
+            "model_id": "qlib_v3_1_book1_20d_cs_ridge",
             "declared_horizon": "20_TRADING_DAYS_OPEN_TO_OPEN",
             "features": QLIB_BOOK1_FEATURES,
-            "l2_penalty": 3000.0,
+            "l2_penalty": float(l2_penalty),
             "weights": [round(w, 6) for w in weights],
             "ols_intercept_pct": round(ols_a, 6),
             "ols_slope": round(ols_b, 6),
-            "train_samples": len(Xq),
+            "ols_calibration_source": calib_source,
+            "embargo_trading_days": embargo_days if len(val_dis) > 0 else 0,
+            "val_rank_ic": val_rank_ic,
+            "train_ew_20d_drift_bps": mean_tr_drift_bps,
+            "inner_train_samples": len(X_tr),
+            "val_samples": len(X_val),
+            "train_samples": len(X_all),
+            "train_date_range": [vdays[tr_dis[0]], vdays[tr_dis[-1]]] if tr_dis else [],
+            "val_date_range": [vdays[val_dis[0]], vdays[val_dis[-1]]] if val_dis else [],
             "max_train_date": cutoff,
         }
         core["artifact_sha256"] = sha256_json(core)
         core["trained_at"] = datetime.now().isoformat()
         return core
 
-    def fit_book2_15m_causal(self, conn: sqlite3.Connection, max_train_date: Optional[str] = None) -> Dict[str, Any]:
+    def fit_book2_15m_causal(
+        self,
+        conn: sqlite3.Connection,
+        max_train_date: Optional[str] = None,
+        l2_penalty: float = 1500.0,
+    ) -> Dict[str, Any]:
         """
         Fits Book 2 `Entry -> 15:15:00 IST` residual return forecaster strictly on completed sessions `<= cutoff`
-        with `>= 1` full session embargo.
+        with chronological Train -> 1-Session Embargo -> Held-Out Validation OLS calibration.
         """
         fno_set = load_fno_eligible_set(conn)
         date_clause = "AND substr(date,1,10) <= ?" if max_train_date else ""
@@ -242,7 +356,7 @@ class QlibHorizonForecaster:
         dstats: Dict[Tuple[str, int], Dict[str, Any]] = {}
         syms_on_d: Dict[int, List[str]] = defaultdict(list)
         for di, d_s in enumerate(vdays):
-            for sym in fno_set:
+            for sym in sorted(fno_set):
                 bls = bars_td.get((sym, d_s))
                 if not bls:
                     continue
@@ -258,8 +372,7 @@ class QlibHorizonForecaster:
                 dstats[(sym, di)] = {"close": bls[-1][4], "p15": p15, "rng": (dh - dl) / do * 100.0, "turn": tt, "cvm": cvm}
 
         eval_hms = {"09:30", "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15", "11:30", "11:45", "12:00", "12:15", "12:30"}
-        Xq: List[List[float]] = []
-        yq: List[float] = []
+        by_di_rows: Dict[int, List[Tuple[List[float], float]]] = defaultdict(list)
 
         for di in range(15, len(vdays)):
             d_s = vdays[di]
@@ -270,8 +383,10 @@ class QlibHorizonForecaster:
                     fwd_by_hm[b[0]].append((p15 - b[1]) / b[1] * 100.0)
             mkt_fwd = {hm: sum(vs) / len(vs) for hm, vs in fwd_by_hm.items() if vs}
 
-            raw_hm: Dict[str, List[Dict[str, float]]] = defaultdict(list)
+            raw_hm: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
             for sym in syms_on_d[di]:
+                bare = sym.replace(".NS", "").replace(".BO", "")
+                sector = resolve_fno_sector(bare)
                 h15 = [dstats[(sym, j)] for j in range(di - 15, di) if (sym, j) in dstats]
                 if len(h15) < 8:
                     continue
@@ -302,6 +417,7 @@ class QlibHorizonForecaster:
                     clv = ((bc - bl) / rng) if rng > 1e-9 else 0.50
                     vwap = cpv / max(1.0, cv)
                     raw_hm[hm].append({
+                        "sector": sector,
                         "ro": (bc - do) / do * 100.0,
                         "vw": (bc - vwap) / max(1e-6, atr_px),
                         "gp": (do - pdc) / pdc * 100.0,
@@ -313,9 +429,15 @@ class QlibHorizonForecaster:
                         "res_f": res_f,
                     })
 
-            for hm, items in raw_hm.items():
+            for hm in sorted(raw_hm.keys()):
+                items = raw_hm[hm]
                 if len(items) < 30:
                     continue
+                sec_ros: Dict[str, List[float]] = defaultdict(list)
+                mkt_ro_avg = sum(x["ro"] for x in items) / len(items)
+                for x in items:
+                    sec_ros[x["sector"]].append(x["ro"])
+                sec_ro_mean = {s: (sum(vs) / len(vs) if len(vs) >= 2 else mkt_ro_avg) for s, vs in sec_ros.items()}
                 z_ro = cs_zscore([x["ro"] for x in items])
                 z_vw = cs_zscore([x["vw"] for x in items])
                 z_gp = cs_zscore([x["gp"] for x in items])
@@ -324,27 +446,70 @@ class QlibHorizonForecaster:
                 z_clv = cs_zscore([x["clv"] for x in items])
                 z_rv = cs_zscore([x["rv"] for x in items])
                 z_adr = cs_zscore([x["adr"] for x in items])
-                for i in range(0, len(items), 2):
-                    x = items[i]
-                    Xq.append([
+                z_sr = cs_zscore([x["ro"] - sec_ro_mean.get(x["sector"], mkt_ro_avg) for x in items])
+                for i, x in enumerate(items):
+                    fv = [
                         1.0, z_ro[i], z_vw[i], z_gp[i], z_r3[i], z_r10[i],
-                        z_clv[i], z_rv[i] * (1.0 if x["ro"] >= 0 else -1.0), z_adr[i],
-                    ])
-                    yq.append(x["res_f"])
+                        z_clv[i], z_rv[i] * (1.0 if x["ro"] >= 0 else -1.0), z_adr[i], z_sr[i],
+                    ]
+                    by_di_rows[di].append((fv, x["res_f"]))
 
-        weights = solve_ridge(Xq, yq, l2=1500.0) if Xq else [0.0, -0.04, -0.05, -0.02, -0.02, -0.01, -0.02, -0.03, 0.01]
-        raw_preds = [sum(w * v for w, v in zip(weights, row)) for row in Xq]
-        ols_a, ols_b = fit_ols_1d(raw_preds, yq) if Xq else (0.0, 1.0)
+        eval_dis = sorted(by_di_rows.keys())
+        if len(eval_dis) >= 6:
+            sp = max(3, int(0.75 * len(eval_dis)))
+            tr_dis = eval_dis[:sp]
+            val_dis = eval_dis[sp + 1:]  # >= 1 full session embargo
+        else:
+            tr_dis = eval_dis
+            val_dis = []
+
+        X_tr = [row[0] for d in tr_dis for row in by_di_rows[d]]
+        y_tr = [row[1] for d in tr_dis for row in by_di_rows[d]]
+        X_val = [row[0] for d in val_dis for row in by_di_rows[d]]
+        y_val = [row[1] for d in val_dis for row in by_di_rows[d]]
+        X_all = [row[0] for d in eval_dis for row in by_di_rows[d]]
+        y_all = [row[1] for d in eval_dis for row in by_di_rows[d]]
+
+        default_b2_w = [0.0, -0.04, -0.05, -0.02, -0.02, -0.01, -0.02, -0.03, 0.01, -0.02]
+        w_inner = solve_ridge(X_tr, y_tr, l2=l2_penalty) if X_tr else default_b2_w
+        ols_a = 0.0  # Cross-sectional market-demeaned residuals have theoretical expectation 0.0
+
+        if len(X_val) >= 50:
+            val_raw = [sum(w * v for w, v in zip(w_inner, row)) for row in X_val]
+            _, ols_b_val = fit_ols_1d(val_raw, y_val)
+            val_rank_ic = _spearman_rank_ic(val_raw, y_val)
+            if val_rank_ic <= 0.005 or ols_b_val <= 0.0:
+                ols_b = 0.0
+                calib_source = "HELD_OUT_VALIDATION_NONPOSITIVE_IC_ABSTAIN"
+            else:
+                w_v = len(X_val) / (len(X_val) + 5000.0)
+                ols_b = max(0.25, min(1.50, w_v * ols_b_val + (1.0 - w_v) * 0.85))
+                calib_source = "HELD_OUT_VALIDATION_1D_EMBARGO_SHRUNK"
+        elif X_tr:
+            tr_raw = [sum(w * v for w, v in zip(w_inner, row)) for row in X_tr]
+            _, ols_b_tr = fit_ols_1d(tr_raw, y_tr)
+            ols_b = max(0.35, min(1.25, 0.50 * max(0.0, ols_b_tr) + 0.50 * 0.75))
+            val_rank_ic = _spearman_rank_ic(tr_raw, y_tr)
+            calib_source = "IN_SAMPLE_FALLBACK_SMALL_DB"
+        else:
+            ols_b, val_rank_ic, calib_source = 1.0, 0.0, "DEFAULT_FALLBACK"
+
+        weights = solve_ridge(X_all, y_all, l2=l2_penalty) if X_all else default_b2_w
 
         core = {
-            "model_id": "qlib_v3_book2_15m_cs_ridge",
+            "model_id": "qlib_v3_1_book2_15m_cs_ridge",
             "declared_horizon": "ENTRY_TO_1515_IST_SQUAREOFF",
             "features": QLIB_BOOK2_FEATURES,
-            "l2_penalty": 1500.0,
+            "l2_penalty": float(l2_penalty),
             "weights": [round(w, 6) for w in weights],
             "ols_intercept_pct": round(ols_a, 6),
             "ols_slope": round(ols_b, 6),
-            "train_samples": len(Xq),
+            "ols_calibration_source": calib_source,
+            "embargo_sessions": 1 if len(val_dis) > 0 else 0,
+            "val_rank_ic": val_rank_ic,
+            "inner_train_samples": len(X_tr),
+            "val_samples": len(X_val),
+            "train_samples": len(X_all),
             "max_train_date": vdays[-1] if vdays else (max_train_date or ""),
         }
         core["artifact_sha256"] = sha256_json(core)
@@ -360,24 +525,38 @@ class QlibHorizonForecaster:
 
         w = art["weights"]
         oa, ob = float(art.get("ols_intercept_pct", 0.0)), float(art.get("ols_slope", 1.0))
-        z1 = cs_zscore([c["mom_12_1_pct"] for c in cands])
-        z2 = cs_zscore([c["mom_6_1_pct"] for c in cands])
-        z3 = cs_zscore([c["sharpe_12_1"] for c in cands])
-        z4 = cs_zscore([c["near_52w_ratio"] for c in cands])
-        z5 = cs_zscore([c["pullback_20d_pct"] for c in cands])
+        drift_bps = float(art.get("train_ew_20d_drift_bps", 35.0))
+        n_w = len(w)
+
+        z_mom12 = cs_zscore([float(c.get("mom_12_1_pct", 0.0)) for c in cands])
+        z_mom6_raw = cs_zscore([float(c.get("mom_6_1_pct", 0.0)) for c in cands])
+        z_sec6 = cs_zscore([float(c.get("sector_resid_mom_6m_pct", c.get("mom_6_1_pct", 0.0))) for c in cands])
+        z_sh = cs_zscore([float(c.get("sharpe_12_1", 0.0)) for c in cands])
+        z_onid = cs_zscore([float(c.get("overnight_vs_intraday_20d_pct", 0.0)) for c in cands])
+        z_fip = cs_zscore([float(c.get("fip_smoothness_60d", 0.0)) for c in cands])
+        z_ud = cs_zscore([float(c.get("up_down_vol_20d", 0.0)) for c in cands])
+        z_n52 = cs_zscore([float(c.get("near_52w_ratio", 0.0)) for c in cands])
+        z_pb20 = cs_zscore([float(c.get("pullback_20d_pct", 0.0)) for c in cands])
+        z_am = cs_zscore([float(c.get("low_amihud_20d", 0.0)) for c in cands])
 
         raw_scores = []
         for i, c in enumerate(cands):
-            fv = [1.0, z1[i], z2[i], z3[i], z4[i], z5[i]]
+            if n_w == 6:
+                fv = [1.0, z_mom12[i], z_mom6_raw[i], z_sh[i], z_n52[i], z_pb20[i]]
+            else:
+                fv = [1.0, z_mom12[i], z_sec6[i], z_sh[i], z_onid[i], z_fip[i], z_ud[i], z_n52[i], z_pb20[i], z_am[i]]
             raw_q = sum(wi * vi for wi, vi in zip(w, fv))
             cal_pct = oa + ob * raw_q
             c["qlib_expected_gross_bps"] = round(cal_pct * 100.0, 2)
-            raw_scores.append(cal_pct)
+            c["book1_empirical_drift_bps"] = drift_bps
+            raw_scores.append(raw_q)
 
-        s_sorted = sorted(raw_scores)
-        n = max(1, len(s_sorted))
-        for c, sc in zip(cands, raw_scores):
-            c["qlib_pct_rank"] = round(sum(1 for v in s_sorted if v <= sc) / n, 4)
+        raw_sorted = sorted(raw_scores)
+        n = max(1, len(raw_sorted))
+        for c, rq in zip(cands, raw_scores):
+            lt = sum(1 for v in raw_sorted if v < rq)
+            eq = sum(1 for v in raw_sorted if v == rq)
+            c["qlib_pct_rank"] = round((lt + 0.5 * eq) / n, 4)
         return cands
 
     def score_book2_snapshot(self, snapshot: Dict[str, Any], artifact: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
@@ -389,28 +568,34 @@ class QlibHorizonForecaster:
 
         w = art["weights"]
         oa, ob = float(art.get("ols_intercept_pct", 0.0)), float(art.get("ols_slope", 1.0))
-        z_ro = cs_zscore([x["ret_open_pct"] for x in items])
-        z_vw = cs_zscore([x["vwap_atr"] for x in items])
-        z_gp = cs_zscore([x["gap_pct"] for x in items])
-        z_r3 = cs_zscore([x["ret_3d_prior"] for x in items])
-        z_r10 = cs_zscore([x["ret_10d_prior"] for x in items])
-        z_clv = cs_zscore([x["clv"] - 0.50 for x in items])
-        z_rv = cs_zscore([math.log1p(x["rvol"]) for x in items])
-        z_adr = cs_zscore([x["adr_pct"] for x in items])
+        n_w = len(w)
+        z_ro = cs_zscore([float(x["ret_open_pct"]) for x in items])
+        z_vw = cs_zscore([float(x["vwap_atr"]) for x in items])
+        z_gp = cs_zscore([float(x["gap_pct"]) for x in items])
+        z_r3 = cs_zscore([float(x["ret_3d_prior"]) for x in items])
+        z_r10 = cs_zscore([float(x["ret_10d_prior"]) for x in items])
+        z_clv = cs_zscore([float(x["clv"]) - 0.50 for x in items])
+        z_rv = cs_zscore([math.log1p(float(x["rvol"])) for x in items])
+        z_adr = cs_zscore([float(x["adr_pct"]) for x in items])
+        z_sr = cs_zscore([float(x.get("sector_resid_pct", 0.0)) for x in items])
 
-        cal_list = []
+        raw_list = []
         for i, x in enumerate(items):
             fv = [
                 1.0, z_ro[i], z_vw[i], z_gp[i], z_r3[i], z_r10[i],
                 z_clv[i], z_rv[i] * (1.0 if x["ret_open_pct"] >= 0 else -1.0), z_adr[i],
             ]
+            if n_w >= 10:
+                fv.append(z_sr[i])
             raw_q = sum(wi * vi for wi, vi in zip(w, fv))
             cal_pct = oa + ob * raw_q
             x["qlib_stock_residual_pct"] = round(cal_pct, 4)
-            cal_list.append(cal_pct)
+            raw_list.append(raw_q)
 
-        s_sorted = sorted(cal_list)
-        n = max(1, len(s_sorted))
-        for x, sc in zip(items, cal_list):
-            x["qlib_pct_rank"] = round(sum(1 for v in s_sorted if v <= sc) / n, 4)
+        raw_sorted = sorted(raw_list)
+        n = max(1, len(raw_sorted))
+        for x, rq in zip(items, raw_list):
+            lt = sum(1 for v in raw_sorted if v < rq)
+            eq = sum(1 for v in raw_sorted if v == rq)
+            x["qlib_pct_rank"] = round((lt + 0.5 * eq) / n, 4)
         return items

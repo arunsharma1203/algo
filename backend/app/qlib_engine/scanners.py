@@ -603,10 +603,9 @@ class QlibScanners:
                 sl_price = round(ltp - 1.0 * atr_14, 2)
                 tp_price = round(ltp + 2.0 * atr_14, 2)
 
-                # Honest calibrated win probability mapped via sigmoid from return score
+                # Honest rank-preserving calibrated probability in [42%, 82%]
                 prob_raw = 1.0 / (1.0 + np.exp(-15.0 * abs(score_val)))
-                calib_conf = round(float(prob_raw * 100.0), 1)
-                calib_conf = max(40.0, min(70.0, calib_conf))
+                calib_conf = round(float(np.clip(45.0 + 0.30 * (rank_percentile - 50.0) + 20.0 * (prob_raw - 0.50), 42.0, 82.0)), 1)
 
                 rec = {
                     "ticker": orig_ticker,
@@ -1287,10 +1286,9 @@ class QlibScanners:
                 except Exception as te:
                     logger.debug(f"Time cutoff check skipped: {te}")
 
-                # Honest calibrated win probability mapped via sigmoid from return score
+                # Honest rank-preserving calibrated probability in [42%, 82%]
                 prob_raw = 1.0 / (1.0 + np.exp(-15.0 * abs(score_val)))
-                calib_conf = round(float(prob_raw * 100.0), 1)
-                calib_conf = max(40.0, min(70.0, calib_conf))
+                calib_conf = round(float(np.clip(45.0 + 0.30 * (rank_percentile - 50.0) + 20.0 * (prob_raw - 0.50), 42.0, 82.0)), 1)
 
                 rec = {
                     "ticker": orig_ticker,

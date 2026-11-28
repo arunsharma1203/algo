@@ -11,7 +11,7 @@ Enforces:
 import hashlib
 import math
 import statistics
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 def round_nse_eq_tick(price: float, tick: float = 0.05) -> float:
@@ -200,13 +200,22 @@ class RegularizedBoostedStumpPAV:
     monotonic isotonic probability calibration. Serializable to pure JSON.
     """
 
-    def __init__(self, n_trees: int = 8, lr: float = 0.10, min_leaf: int = 30):
+    def __init__(
+        self,
+        n_trees: int = 8,
+        lr: float = 0.10,
+        min_leaf: int = 30,
+        max_splits_per_feature: Optional[int] = None,
+    ):
         self.n_trees = n_trees
         self.lr = lr
         self.min_leaf = min_leaf
+        self.max_splits_per_feature = max_splits_per_feature
         self.base_log_odds = 0.0
         self.stumps: List[Tuple[int, float, float, float]] = []
         self.pav: List[Tuple[float, float, float]] = []
+        self.pav_source: str = "IN_SAMPLE_FALLBACK"
+        self.feature_split_counts: Dict[int, int] = {}
 
     @staticmethod
     def _sig(z: float) -> float:
@@ -215,8 +224,47 @@ class RegularizedBoostedStumpPAV:
         ez = math.exp(max(-30.0, z))
         return ez / (1.0 + ez)
 
-    def fit(self, X: Sequence[Sequence[float]], y_bin: Sequence[int], max_rows: int = 12000) -> None:
-        self.stumps, self.pav = [], []
+    def _raw_score(self, row: Sequence[float]) -> float:
+        return round(
+            self.base_log_odds
+            + sum(self.lr * (lv if float(row[j]) <= thr else rv) for j, thr, lv, rv in self.stumps),
+            9,
+        )
+
+    @staticmethod
+    def _fit_pav_blocks(scores: Sequence[float], y_bin: Sequence[int]) -> List[Tuple[float, float, float]]:
+        grouped: Dict[float, List[float]] = {}
+        for s, yb in zip(scores, y_bin):
+            key = round(float(s), 9)
+            if key not in grouped:
+                grouped[key] = [float(s), float(s), float(yb), 1.0]
+            else:
+                grouped[key][2] += float(yb)
+                grouped[key][3] += 1.0
+        blocks = [grouped[k] for k in sorted(grouped.keys())]
+        idx = 0
+        while idx < len(blocks) - 1:
+            if (blocks[idx][2] / blocks[idx][3]) > (blocks[idx + 1][2] / blocks[idx + 1][3]):
+                blocks[idx][1] = blocks[idx + 1][1]
+                blocks[idx][2] += blocks[idx + 1][2]
+                blocks[idx][3] += blocks[idx + 1][3]
+                blocks.pop(idx + 1)
+                if idx > 0:
+                    idx -= 1
+            else:
+                idx += 1
+        return [(float(b[0]), float(b[1]), float(b[2] / b[3])) for b in blocks]
+
+    def fit(
+        self,
+        X: Sequence[Sequence[float]],
+        y_bin: Sequence[int],
+        max_rows: int = 12000,
+        X_val: Optional[Sequence[Sequence[float]]] = None,
+        y_val: Optional[Sequence[int]] = None,
+    ) -> None:
+        self.stumps, self.pav, self.feature_split_counts = [], [], {}
+        self.pav_source = "IN_SAMPLE_FALLBACK"
         n0 = len(y_bin)
         if n0 < 40:
             self.base_log_odds = 0.0
@@ -236,11 +284,18 @@ class RegularizedBoostedStumpPAV:
             splits.append(sorted(set(cs[min(n - 1, int(n * q))] for q in (0.15, 0.30, 0.50, 0.70, 0.85))))
 
         ml = min(self.min_leaf, max(15, n // 10))
+        max_sp = self.max_splits_per_feature
         for _ in range(self.n_trees):
             res = [float(y_bin[i]) - self._sig(f_vals[i]) for i in range(n)]
             tot_r = sum(res)
             bg, bst = -1.0, None
-            for j in range(nf):
+            eligible_feats = [
+                j for j in range(nf)
+                if max_sp is None or self.feature_split_counts.get(j, 0) < max_sp
+            ]
+            if not eligible_feats:
+                eligible_feats = list(range(nf))
+            for j in eligible_feats:
                 for thr in splits[j]:
                     ls, lc = 0.0, 0
                     for i in range(n):
@@ -259,39 +314,27 @@ class RegularizedBoostedStumpPAV:
                 break
             self.stumps.append(bst)
             j, thr, lv, rv = bst
+            self.feature_split_counts[j] = self.feature_split_counts.get(j, 0) + 1
             for i in range(n):
                 f_vals[i] += self.lr * (lv if float(X[i][j]) <= thr else rv)
 
-        # Pre-aggregate exact/near-identical discrete tree scores `s` BEFORE Pool-Adjacent-Violators
-        # so tied `(s, y=0)` / `(s, y=1)` boundary rows never create spurious 0.00 or 1.00 singleton blocks.
-        grouped: Dict[float, List[float]] = {}
-        for s, yb in zip(f_vals, y_bin):
-            key = round(float(s), 9)
-            if key not in grouped:
-                grouped[key] = [float(s), float(s), float(yb), 1.0]
-            else:
-                grouped[key][2] += float(yb)
-                grouped[key][3] += 1.0
-        blocks = [grouped[k] for k in sorted(grouped.keys())]
-        idx = 0
-        while idx < len(blocks) - 1:
-            if (blocks[idx][2] / blocks[idx][3]) > (blocks[idx + 1][2] / blocks[idx + 1][3]):
-                blocks[idx][1] = blocks[idx + 1][1]
-                blocks[idx][2] += blocks[idx + 1][2]
-                blocks[idx][3] += blocks[idx + 1][3]
-                blocks.pop(idx + 1)
-                if idx > 0:
-                    idx -= 1
-            else:
-                idx += 1
-        self.pav = [(float(b[0]), float(b[1]), float(b[2] / b[3])) for b in blocks]
+        # Fit PAV strictly on held-out chronological validation fold when sufficiently populated & non-degenerate
+        if (
+            X_val is not None
+            and y_val is not None
+            and len(y_val) >= 20
+            and 0 < sum(int(y) for y in y_val) < len(y_val)
+        ):
+            val_scores = [self._raw_score(r) for r in X_val]
+            self.pav = self._fit_pav_blocks(val_scores, y_val)
+            self.pav_source = "HELD_OUT_VALIDATION"
+        else:
+            # Pre-aggregate exact/near-identical discrete tree scores BEFORE PAV fallback
+            self.pav = self._fit_pav_blocks(f_vals, y_bin)
+            self.pav_source = "IN_SAMPLE_FALLBACK"
 
     def predict_proba(self, row: Sequence[float]) -> float:
-        s = round(
-            self.base_log_odds
-            + sum(self.lr * (lv if float(row[j]) <= thr else rv) for j, thr, lv, rv in self.stumps),
-            9,
-        )
+        s = self._raw_score(row)
         if not self.pav:
             return self._sig(s)
         if s <= self.pav[0][0]:
@@ -308,6 +351,9 @@ class RegularizedBoostedStumpPAV:
             "n_trees": self.n_trees,
             "lr": self.lr,
             "min_leaf": self.min_leaf,
+            "max_splits_per_feature": self.max_splits_per_feature,
+            "pav_source": self.pav_source,
+            "feature_split_counts": {str(k): int(v) for k, v in self.feature_split_counts.items()},
             "base_log_odds": self.base_log_odds,
             "stumps": [list(t) for t in self.stumps],
             "pav": [list(b) for b in self.pav],
@@ -315,12 +361,19 @@ class RegularizedBoostedStumpPAV:
 
     @classmethod
     def from_dict(cls, data: Dict) -> "RegularizedBoostedStumpPAV":
+        max_sp_raw = data.get("max_splits_per_feature")
         inst = cls(
             n_trees=int(data.get("n_trees", 8)),
             lr=float(data.get("lr", 0.10)),
             min_leaf=int(data.get("min_leaf", 30)),
+            max_splits_per_feature=int(max_sp_raw) if max_sp_raw is not None else None,
         )
         inst.base_log_odds = float(data.get("base_log_odds", 0.0))
+        inst.pav_source = str(data.get("pav_source", "IN_SAMPLE_FALLBACK"))
+        inst.feature_split_counts = {
+            int(k): int(v)
+            for k, v in (data.get("feature_split_counts") or {}).items()
+        }
         inst.stumps = [(int(t[0]), float(t[1]), float(t[2]), float(t[3])) for t in data.get("stumps", [])]
         inst.pav = [(float(b[0]), float(b[1]), float(b[2])) for b in data.get("pav", [])]
         return inst

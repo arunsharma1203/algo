@@ -1,5 +1,5 @@
 {
-  "model_id": "qlib_v3_book2_15m_cs_ridge",
+  "model_id": "qlib_v3_1_book2_15m_cs_ridge",
   "declared_horizon": "ENTRY_TO_1515_IST_SQUAREOFF",
   "features": [
     "INTERCEPT",
@@ -10,24 +10,31 @@
     "Z_RET_10D_PRIOR",
     "Z_CLV_CENTERED",
     "Z_SIGNED_LOG_RVOL",
-    "Z_ADR"
+    "Z_ADR",
+    "Z_SECTOR_RESID"
   ],
   "l2_penalty": 1500.0,
   "weights": [
-    -0.002313,
-    -0.031551,
-    0.041587,
-    -0.016501,
-    -0.022521,
-    -0.022909,
-    -0.014831,
-    0.008564,
-    -0.046115
+    0.001451,
+    -0.015638,
+    0.044531,
+    -0.019101,
+    -0.026508,
+    -0.006996,
+    -0.011795,
+    0.019272,
+    -0.029901,
+    -0.005721
   ],
-  "ols_intercept_pct": 8.2e-05,
-  "ols_slope": 1.022915,
-  "train_samples": 83291,
-  "max_train_date": "2026-11-13",
-  "artifact_sha256": "f28c96865acfa8acecf1c7160fa1e632e398d23068f0e2d881ecb1207d8d7f24",
-  "trained_at": "2026-11-16T18:10:03.432123"
+  "ols_intercept_pct": 0.0,
+  "ols_slope": 0.803949,
+  "ols_calibration_source": "HELD_OUT_VALIDATION_1D_EMBARGO_SHRUNK",
+  "embargo_sessions": 1,
+  "val_rank_ic": 0.0376,
+  "inner_train_samples": 136146,
+  "val_samples": 45421,
+  "train_samples": 183673,
+  "max_train_date": "2026-11-26",
+  "artifact_sha256": "c2096a27bfa769fdf78b76c39bdd351185460ebc6806347d62e5441a5a28173c",
+  "trained_at": "2026-11-28T22:10:42.478825"
 }

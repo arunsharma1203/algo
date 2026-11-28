@@ -458,6 +458,69 @@ class UpstoxStreamService:
             atp = float(market_ff.get("atp") or ltp)
             vtt = int(market_ff.get("vtt") or 0)
 
+            # Parse 5-level Order Book (`bidAskQuote`), total bid/ask quantities (`tbq`/`tsq`), and OI
+            market_level = market_ff.get("marketLevel") or {}
+            quotes_l5 = market_level.get("bidAskQuote") or []
+            best_bid = None
+            best_ask = None
+            best_bid_qty = None
+            best_ask_qty = None
+            l5_bid_qty = 0
+            l5_ask_qty = 0
+            if isinstance(quotes_l5, list) and quotes_l5:
+                for idx_lv, lv in enumerate(quotes_l5[:5]):
+                    if not isinstance(lv, dict):
+                        continue
+                    try:
+                        bp = float(lv.get("bidP") or 0.0)
+                        bq = int(float(lv.get("bidQ") or 0))
+                    except (TypeError, ValueError):
+                        bp, bq = 0.0, 0
+                    try:
+                        ap = float(lv.get("askP") or 0.0)
+                        aq = int(float(lv.get("askQ") or 0))
+                    except (TypeError, ValueError):
+                        ap, aq = 0.0, 0
+                    if bq > 0 and bp > 0.0:
+                        l5_bid_qty += bq
+                        if idx_lv == 0 or best_bid is None:
+                            best_bid = bp
+                            best_bid_qty = bq
+                    if aq > 0 and ap > 0.0:
+                        l5_ask_qty += aq
+                        if idx_lv == 0 or best_ask is None:
+                            best_ask = ap
+                            best_ask_qty = aq
+
+            is_crossed = bool(best_bid is not None and best_ask is not None and best_ask < best_bid)
+            has_l1_depth = bool(best_bid is not None and best_ask is not None and not is_crossed)
+            spread_bps = None
+            microprice = None
+            if best_bid is not None and best_ask is not None and best_bid > 0 and best_ask > 0:
+                mid = 0.5 * (best_bid + best_ask)
+                if mid > 0:
+                    spread_bps = round(((best_ask - best_bid) / mid) * 10000.0, 2)
+                if has_l1_depth and (best_bid_qty or 0) > 0 and (best_ask_qty or 0) > 0:
+                    microprice = round(
+                        (best_bid * best_ask_qty + best_ask * best_bid_qty) / float(best_bid_qty + best_ask_qty),
+                        4,
+                    )
+
+            obi_l5 = (
+                round((l5_bid_qty - l5_ask_qty) / float(l5_bid_qty + l5_ask_qty), 4)
+                if (has_l1_depth and (l5_bid_qty + l5_ask_qty) > 0)
+                else None
+            )
+            tbq = float(market_ff.get("tbq") or 0.0)
+            tsq = float(market_ff.get("tsq") or 0.0)
+            tbq_tsq_imbalance = (
+                round((tbq - tsq) / (tbq + tsq), 4)
+                if (tbq + tsq) > 0.0
+                else None
+            )
+            efd = market_ff.get("eFeedDetails") or {}
+            oi_val = float(market_ff.get("oi") or efd.get("oi") or 0.0)
+
             # Update live quote cache
             with self._lock:
                 self._total_ticks += 1
@@ -471,6 +534,21 @@ class UpstoxStreamService:
                     "close": ltp,
                     "cp": cp,
                     "volume": vtt,
+                    "oi": oi_val,
+                    "tbq": tbq,
+                    "tsq": tsq,
+                    "tbq_tsq_imbalance": tbq_tsq_imbalance,
+                    "best_bid": best_bid,
+                    "best_ask": best_ask,
+                    "best_bid_qty": best_bid_qty,
+                    "best_ask_qty": best_ask_qty,
+                    "l5_bid_qty": l5_bid_qty,
+                    "l5_ask_qty": l5_ask_qty,
+                    "obi_l5": obi_l5,
+                    "spread_bps": spread_bps,
+                    "microprice": microprice,
+                    "is_crossed_book": is_crossed,
+                    "has_l1_depth": has_l1_depth,
                     "timestamp_ms": ltt,
                     "quote_timestamp": datetime.fromtimestamp(ltt / 1000.0).isoformat(),
                     "quote_freshness": "REAL_TIME",
@@ -939,6 +1017,38 @@ class UpstoxStreamService:
                         earliest_dt = b_dt
                         earliest_open = float(b["open"])
             return earliest_open
+
+    def get_live_microstructure(self, symbol: str, max_age_ms: int = MAX_QUOTE_AGE_MS) -> Optional[Dict[str, Any]]:
+        """Non-blocking read-only getter for fresh WebSocket L1/L5 order book & imbalance telemetry."""
+        canonical = normalize_ticker(symbol)
+        clean = canonical.replace(".NS", "").replace(".BO", "").strip().upper()
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            q = self._live_quotes.get(canonical) or self._live_quotes.get(clean)
+            if not q:
+                return None
+            age_ms = max(0, now_ms - int(q.get("timestamp_ms") or 0))
+            if age_ms > max_age_ms:
+                return None
+            return {
+                "ticker": canonical,
+                "ltp": q.get("ltp"),
+                "best_bid": q.get("best_bid"),
+                "best_ask": q.get("best_ask"),
+                "best_bid_qty": q.get("best_bid_qty"),
+                "best_ask_qty": q.get("best_ask_qty"),
+                "l5_bid_qty": q.get("l5_bid_qty"),
+                "l5_ask_qty": q.get("l5_ask_qty"),
+                "obi_l5": q.get("obi_l5"),
+                "tbq_tsq_imbalance": q.get("tbq_tsq_imbalance"),
+                "spread_bps": q.get("spread_bps"),
+                "microprice": q.get("microprice"),
+                "oi": q.get("oi"),
+                "is_crossed_book": bool(q.get("is_crossed_book", False)),
+                "has_l1_depth": bool(q.get("has_l1_depth", False)),
+                "age_ms": age_ms,
+                "source": "UPSTOX_WS_L5",
+            }
 
     # ──────────────────────────────────────────────────────────────────────────
     # STATUS & TELEMETRY

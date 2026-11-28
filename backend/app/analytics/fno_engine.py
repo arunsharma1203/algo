@@ -1,6 +1,9 @@
+import json
+import sqlite3
 import time
 import logging
 import random
+from datetime import datetime
 from typing import Dict, Any, Optional, List
 
 try:
@@ -16,13 +19,291 @@ _FNO_CACHE = {
     'data': {},
     'timestamp': 0
 }
+_FNO_CONTRACT_EXPIRY_CACHE: Dict[str, Any] = {}
 _FNO_CACHE_TTL = 180  # 3 minutes cache
+
+_UPSTOX_INDEX_KEY_MAP = {
+    "NIFTY": "NSE_INDEX|Nifty 50",
+    "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+    "FINNIFTY": "NSE_INDEX|Nifty Fin Service",
+    "MIDCPNIFTY": "NSE_INDEX|NIFTY MID SELECT",
+    "NIFTYNXT50": "NSE_INDEX|Nifty Next 50",
+}
 
 USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_3_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15"
 ]
+
+
+def _persist_fno_cache_row(parsed: Dict[str, Any], source: str = "upstox") -> None:
+    """Best-effort causal cache write to fno_option_chain_cache without interfering with tests."""
+    try:
+        from app.data.database import get_db_path, is_testing_environment
+        if is_testing_environment():
+            return
+        db_p = get_db_path()
+        conn = sqlite3.connect(db_p, timeout=8.0)
+        try:
+            tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_option_chain_cache'"
+            ).fetchone()
+            if not tbl:
+                return
+            now_iso = datetime.now().isoformat()
+            epoch_now = time.time()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO fno_option_chain_cache (
+                    symbol, spot_price, pcr, pcr_sentiment, bias, max_pain,
+                    selected_expiry, expiry_dates, atm_strike, call_walls, put_walls,
+                    buildup, fetched_at, epoch_fetched, freshness_state, source,
+                    http_error, is_live_nse, raw_payload
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE', ?, NULL, ?, NULL)
+                """,
+                (
+                    parsed.get("symbol"),
+                    parsed.get("underlying_price"),
+                    parsed.get("pcr"),
+                    parsed.get("pcr_sentiment"),
+                    parsed.get("bias"),
+                    parsed.get("max_pain"),
+                    parsed.get("selected_expiry"),
+                    json.dumps(parsed.get("expiry_dates") or []),
+                    parsed.get("atm_strike"),
+                    json.dumps(parsed.get("call_walls") or []),
+                    json.dumps(parsed.get("put_walls") or []),
+                    parsed.get("buildup"),
+                    now_iso,
+                    epoch_now,
+                    source,
+                    1 if parsed.get("is_live_nse") else 0,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _parse_upstox_option_chain(
+    raw_items: List[Dict[str, Any]],
+    clean_sym: str,
+    all_expiries: List[str],
+    selected_expiry: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    if not raw_items:
+        return None
+    underlying_price = 0.0
+    total_ce_oi = 0
+    total_pe_oi = 0
+    net_ce_oi_chg = 0
+    net_pe_oi_chg = 0
+    ce_strikes = []
+    pe_strikes = []
+    all_strikes = []
+    strikes_dict: Dict[float, Dict[str, Any]] = {}
+    atm_candidates = []
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        strike = float(item.get("strike_price") or 0.0)
+        if strike <= 0.0:
+            continue
+        spot = float(item.get("underlying_spot_price") or 0.0)
+        if spot > 0.0:
+            underlying_price = spot
+        all_strikes.append(strike)
+        s_entry: Dict[str, Any] = {}
+
+        ce = item.get("call_options") or {}
+        if isinstance(ce, dict) and ce:
+            md = ce.get("market_data") or {}
+            gk = ce.get("option_greeks") or {}
+            ce_oi = int(float(md.get("oi") or 0))
+            ce_prev = int(float(md.get("prev_oi") or ce_oi))
+            ce_chg = ce_oi - ce_prev
+            ce_iv = float(gk.get("iv") or 0.0)
+            total_ce_oi += ce_oi
+            net_ce_oi_chg += ce_chg
+            ce_strikes.append((strike, ce_oi, ce_chg))
+            s_entry["CE"] = {
+                "lastPrice": float(md.get("ltp") or 0.0),
+                "bid": float(md.get("bid_price") or 0.0),
+                "ask": float(md.get("ask_price") or 0.0),
+                "oi": ce_oi,
+                "iv": ce_iv,
+                "identifier": ce.get("instrument_key"),
+            }
+
+        pe = item.get("put_options") or {}
+        if isinstance(pe, dict) and pe:
+            md = pe.get("market_data") or {}
+            gk = pe.get("option_greeks") or {}
+            pe_oi = int(float(md.get("oi") or 0))
+            pe_prev = int(float(md.get("prev_oi") or pe_oi))
+            pe_chg = pe_oi - pe_prev
+            pe_iv = float(gk.get("iv") or 0.0)
+            total_pe_oi += pe_oi
+            net_pe_oi_chg += pe_chg
+            pe_strikes.append((strike, pe_oi, pe_chg))
+            s_entry["PE"] = {
+                "lastPrice": float(md.get("ltp") or 0.0),
+                "bid": float(md.get("bid_price") or 0.0),
+                "ask": float(md.get("ask_price") or 0.0),
+                "oi": pe_oi,
+                "iv": pe_iv,
+                "identifier": pe.get("instrument_key"),
+            }
+
+        if s_entry:
+            strikes_dict[strike] = s_entry
+            if underlying_price > 0.0:
+                atm_candidates.append((abs(strike - underlying_price), strike, s_entry))
+
+    if not strikes_dict:
+        return None
+
+    pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
+    if pcr >= 1.25:
+        pcr_sentiment = "STRONG BULLISH FLOOR (Heavy Put Writing)"
+        bias = "BULLISH"
+    elif pcr <= 0.80:
+        pcr_sentiment = "BEARISH CEILING (Heavy Call Writing)"
+        bias = "BEARISH"
+    else:
+        pcr_sentiment = "NEUTRAL / BALANCED"
+        bias = "NEUTRAL"
+
+    atm_strike = None
+    atm_iv = None
+    if atm_candidates:
+        atm_candidates.sort(key=lambda x: x[0])
+        atm_strike = atm_candidates[0][1]
+        atm_entry = atm_candidates[0][2]
+        ivs = [
+            float(atm_entry[side]["iv"])
+            for side in ("CE", "PE")
+            if side in atm_entry and float(atm_entry[side].get("iv") or 0.0) > 0.0
+        ]
+        if ivs:
+            atm_iv = round(sum(ivs) / len(ivs), 2)
+
+    max_pain = compute_max_pain(ce_strikes, pe_strikes, all_strikes, underlying_price)
+    ce_strikes.sort(key=lambda x: x[1], reverse=True)
+    pe_strikes.sort(key=lambda x: x[1], reverse=True)
+    call_walls = [{"strike": s[0], "oi": s[1], "oi_change": s[2]} for s in ce_strikes[:3]]
+    put_walls = [{"strike": s[0], "oi": s[1], "oi_change": s[2]} for s in pe_strikes[:3]]
+
+    # 4-way microstructure buildup signature from PE vs CE OI change asymmetry
+    if net_pe_oi_chg > 0 and net_pe_oi_chg > net_ce_oi_chg * 1.15:
+        buildup = "LONG BUILDUP"
+    elif net_ce_oi_chg > 0 and net_ce_oi_chg > net_pe_oi_chg * 1.15:
+        buildup = "SHORT BUILDUP"
+    elif net_ce_oi_chg < 0 and net_pe_oi_chg >= 0:
+        buildup = "SHORT COVERING"
+    elif net_pe_oi_chg < 0 and net_ce_oi_chg >= 0:
+        buildup = "LONG UNWINDING"
+    else:
+        buildup = "LONG BUILDUP" if bias == "BULLISH" else ("SHORT BUILDUP" if bias == "BEARISH" else "CONSOLIDATION")
+
+    return {
+        "symbol": clean_sym,
+        "status": "live",
+        "underlying_price": round(underlying_price, 2),
+        "pcr": pcr,
+        "pcr_sentiment": pcr_sentiment,
+        "bias": bias,
+        "max_pain": max_pain,
+        "atm_strike": atm_strike,
+        "atm_iv": atm_iv,
+        "net_ce_oi_chg": net_ce_oi_chg,
+        "net_pe_oi_chg": net_pe_oi_chg,
+        "total_ce_oi": total_ce_oi,
+        "total_pe_oi": total_pe_oi,
+        "call_walls": call_walls,
+        "put_walls": put_walls,
+        "buildup": buildup,
+        "expiry_dates": all_expiries[:8],
+        "selected_expiry": selected_expiry,
+        "strikes_data": strikes_dict,
+        "source": "UPSTOX_OPTION_CHAIN",
+        "is_live_nse": True,
+    }
+
+
+def _fetch_upstox_option_chain(clean_sym: str, expiry: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    try:
+        from app.data.upstox_provider import (
+            UPSTOX_BASE_URL,
+            _GLOBAL_UPSTOX_LIMITER,
+            get_instrument_key,
+            get_upstox_token,
+            upstox_request,
+        )
+
+        if _GLOBAL_UPSTOX_LIMITER.is_circuit_open():
+            return None
+        token = get_upstox_token()
+        if not token or len(token) < 15:
+            return None
+
+        inst_key = _UPSTOX_INDEX_KEY_MAP.get(clean_sym)
+        if not inst_key:
+            inst_key = get_instrument_key(clean_sym)
+        if not inst_key:
+            return None
+
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token.strip()}"}
+        epoch_now = time.time()
+        all_expiries: List[str] = []
+        cached_exp = _FNO_CONTRACT_EXPIRY_CACHE.get(inst_key)
+        if cached_exp and (epoch_now - cached_exp[1]) < 3600.0:
+            all_expiries = list(cached_exp[0])
+        else:
+            res_exp = upstox_request(
+                "GET",
+                f"{UPSTOX_BASE_URL}/option/contract",
+                headers=headers,
+                params={"instrument_key": inst_key},
+                timeout=5.0,
+            )
+            if res_exp.status_code == 200:
+                contracts = res_exp.json().get("data") or []
+                exp_set = sorted({
+                    str(c.get("expiry"))[:10]
+                    for c in contracts
+                    if isinstance(c, dict) and c.get("expiry")
+                })
+                all_expiries = exp_set
+                if all_expiries:
+                    _FNO_CONTRACT_EXPIRY_CACHE[inst_key] = (all_expiries, epoch_now)
+
+        target_expiry = expiry or (all_expiries[0] if all_expiries else None)
+        if not target_expiry:
+            return None
+
+        res_chain = upstox_request(
+            "GET",
+            f"{UPSTOX_BASE_URL}/option/chain",
+            headers=headers,
+            params={"instrument_key": inst_key, "expiry_date": target_expiry},
+            timeout=6.0,
+        )
+        if res_chain.status_code != 200:
+            return None
+
+        raw_items = res_chain.json().get("data") or []
+        parsed = _parse_upstox_option_chain(raw_items, clean_sym, all_expiries, target_expiry)
+        if parsed:
+            _persist_fno_cache_row(parsed, source="upstox")
+        return parsed
+    except Exception as e:
+        logger.debug(f"[FnOEngine] Upstox option chain probe note for {clean_sym}: {e}")
+        return None
 
 def _create_nse_session():
     """Initializes a browser-impersonating session for NSE India."""
@@ -54,6 +335,13 @@ def fetch_nse_option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None) 
     # 1. Check cache
     if cache_key in _FNO_CACHE['data'] and (epoch_now - _FNO_CACHE['timestamp']) < _FNO_CACHE_TTL:
         return _FNO_CACHE['data'][cache_key]
+
+    # 1b. Primary live source: Upstox authenticated /option/chain API
+    upstox_parsed = _fetch_upstox_option_chain(clean_sym, expiry=expiry)
+    if upstox_parsed:
+        _FNO_CACHE['data'][cache_key] = upstox_parsed
+        _FNO_CACHE['timestamp'] = epoch_now
+        return upstox_parsed
 
     is_index = clean_sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50")
     type_param = "Indices" if is_index else "Equity"

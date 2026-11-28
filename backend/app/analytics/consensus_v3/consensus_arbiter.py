@@ -15,7 +15,7 @@ Responsibilities:
         + Mandatory `15:10:00 IST` NSE `MIS` square-off (`0` ML exit model initially).
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from app.analytics.consensus_v3.legacy_payoff_estimator import LegacyPayoffEstimator
 from app.analytics.consensus_v3.math_and_costs import (
@@ -29,12 +29,30 @@ class ExitController:
     """Explicit rule-based exit parameters & triggers (ML Exit Challenger locked behind Phase-2 gate)."""
 
     @staticmethod
-    def build_book2_sniffer_exit_plan(item: Dict[str, Any], direction: str, limit_px: float) -> Dict[str, Any]:
+    def build_book2_sniffer_exit_plan(
+        item: Dict[str, Any],
+        direction: str,
+        limit_px: float,
+        playbook_family: str = "SWEEP_REVERSAL",
+    ) -> Dict[str, Any]:
         atr_px = float(item["atr_px"])
-        if direction == "SELL":
-            stop_raw = max(float(item["session_high"]) * 1.0015, limit_px + 0.55 * atr_px)
+        if playbook_family == "ORB30_RS_CONTINUATION":
+            vwap = float(item.get("vwap") or limit_px)
+            orb_h = float(item.get("orb30_high") or limit_px)
+            orb_l = float(item.get("orb30_low") or limit_px)
+            bl = float(item.get("low") or orb_l)
+            bh = float(item.get("high") or orb_h)
+            if direction == "BUY":
+                raw_sl = max(limit_px - 1.25 * atr_px, min(bl, max(orb_l, vwap - 0.35 * atr_px)) - 0.15 * atr_px)
+                stop_raw = min(raw_sl, limit_px - 0.35 * atr_px)
+            else:
+                raw_sl = min(limit_px + 1.25 * atr_px, max(bh, min(orb_h, vwap + 0.35 * atr_px)) + 0.15 * atr_px)
+                stop_raw = max(raw_sl, limit_px + 0.35 * atr_px)
         else:
-            stop_raw = min(float(item["session_low"]) * 0.9985, limit_px - 0.55 * atr_px)
+            if direction == "SELL":
+                stop_raw = max(float(item["session_high"]) * 1.0015, limit_px + 0.55 * atr_px)
+            else:
+                stop_raw = min(float(item["session_low"]) * 0.9985, limit_px - 0.55 * atr_px)
         stop_px = round_nse_eq_tick(stop_raw)
         stop_dist_bps = round(abs(stop_px - limit_px) / max(1e-6, limit_px) * 10000.0, 1)
         return {
@@ -66,6 +84,9 @@ class ConsensusArbiter:
 
     MIN_NET_EDGE_HURDLE_BPS = 8.0
     DISAGREEMENT_PENALTY_WEIGHT = 0.20
+    # Gated strictly behind walk-forward OOS profitability proof (Step 3.4)
+    ENABLE_ORB30_RS_CONTINUATION = False
+    ENABLE_REGIME_GATED_PDL_LONG = False
 
     @classmethod
     def arbitrate_book2_15m_sniffer(
@@ -74,23 +95,41 @@ class ConsensusArbiter:
         legacy_estimator: LegacyPayoffEstimator,
         legacy_artifact: Dict[str, Any],
         slot_cap_inr: float = 100000.0,
+        enable_orb30_rs: Optional[bool] = None,
+        enable_pdl_long: Optional[bool] = None,
     ) -> Dict[str, Any]:
         items = scored_snapshot.get("items", [])
         is_window = bool(scored_snapshot.get("is_sniffer_window", False))
+        use_orb = cls.ENABLE_ORB30_RS_CONTINUATION if enable_orb30_rs is None else bool(enable_orb30_rs)
+        use_pdl = cls.ENABLE_REGIME_GATED_PDL_LONG if enable_pdl_long is None else bool(enable_pdl_long)
 
         approved: List[Dict[str, Any]] = []
         abstained: List[Dict[str, Any]] = []
 
         for it in items:
             trig = it.get("sniffer_trigger")
+            orb_trig = it.get("orb_rs_trigger")
+            playbook_family = it.get("playbook_family") or ("SWEEP_REVERSAL" if trig else None)
+            if not trig and use_orb and orb_trig:
+                trig = orb_trig
+                playbook_family = "ORB30_RS_CONTINUATION"
             if not trig:
                 continue
 
-            direction = "SELL" if trig == "PDH_FAILED_SWEEP_SELL" else "BUY"
+            direction = "SELL" if str(trig).endswith("_SELL") or trig == "PDH_FAILED_SWEEP_SELL" else "BUY"
             dsgn = 1.0 if direction == "BUY" else -1.0
             atr_px = float(it["atr_px"])
-            limit_px = round_nse_eq_tick(float(it["close"]) - dsgn * 0.10 * atr_px)
-            est_shares = max(1, int(min(slot_cap_inr, float(it["liq_1pct_bar_inr"])) // limit_px))
+            if playbook_family == "ORB30_RS_CONTINUATION":
+                if direction == "BUY":
+                    orb_h = float(it.get("orb30_high") or it["close"])
+                    limit_px = round_nse_eq_tick(min(float(it["close"]) - 0.05, max(orb_h, float(it["close"]) - 0.15 * atr_px)))
+                else:
+                    orb_l = float(it.get("orb30_low") or it["close"])
+                    limit_px = round_nse_eq_tick(max(float(it["close"]) + 0.05, min(orb_l, float(it["close"]) + 0.15 * atr_px)))
+            else:
+                limit_px = round_nse_eq_tick(float(it["close"]) - dsgn * 0.10 * atr_px)
+
+            est_shares = max(1, int(min(slot_cap_inr, float(it["liq_1pct_bar_inr"])) // max(0.05, limit_px)))
             cost_info = compute_nse_mis_charges(limit_px, limit_px, est_shares, direction, True, True, 1.0)
             est_cost_bps = cost_info["total_cost_bps"]
 
@@ -107,7 +146,7 @@ class ConsensusArbiter:
             disagreement_bps = round(abs(e_qlib_net_bps - e_leg_net_bps), 2)
             e_cons_net_bps = round(0.50 * e_qlib_net_bps + 0.50 * e_leg_net_bps, 2)
             edge_penalized_bps = round(e_cons_net_bps - cls.DISAGREEMENT_PENALTY_WEIGHT * disagreement_bps, 2)
-            exit_plan = ExitController.build_book2_sniffer_exit_plan(it, direction, limit_px)
+            exit_plan = ExitController.build_book2_sniffer_exit_plan(it, direction, limit_px, playbook_family=playbook_family or "SWEEP_REVERSAL")
             rr_ratio = round(max(0.2, (e_cons_net_bps + est_cost_bps) / max(10.0, exit_plan["stop_distance_bps"])), 2)
 
             # Determine explicit decision / abstention reason
@@ -116,11 +155,16 @@ class ConsensusArbiter:
             if not is_window:
                 decision = "ABSTAIN"
                 abstain_reason = "OUTSIDE_0930_1230_SNIFFER_WINDOW"
-            elif direction == "BUY":
-                # Pre-test verified: PDL Long fades lost net edge (-1.05% both-sides vs +0.66% short-only); abstain unless overridden
+            elif it.get("trend_steamroll_veto"):
+                decision = "ABSTAIN"
+                abstain_reason = "EXTREME_INDEX_TREND_AGAINST_FADE"
+            elif it.get("l1_is_crossed") or ((it.get("l1_spread_bps") or 0.0) > 15.0):
+                decision = "ABSTAIN"
+                abstain_reason = "MICROSTRUCTURE_SPREAD_OR_CROSSED_VETO"
+            elif playbook_family == "SWEEP_REVERSAL" and direction == "BUY" and not use_pdl:
                 decision = "ABSTAIN"
                 abstain_reason = "ASYMMETRIC_LONG_SWEEP_ABSTAIN"
-            elif e_qlib_net_bps <= 5.0 or q_pct > 0.55:
+            elif e_qlib_net_bps <= 5.0 or (direction == "SELL" and q_pct > 0.55) or (playbook_family == "ORB30_RS_CONTINUATION" and direction == "BUY" and q_pct < 0.45):
                 decision = "ABSTAIN"
                 abstain_reason = "QLIB_DISAGREES_OR_LOW_NET_PAYOFF"
             elif p_leg < 0.52 or e_leg_net_bps <= 5.0:
@@ -134,8 +178,10 @@ class ConsensusArbiter:
                 "book": "BOOK2_INTRADAY_MIS_SNIFFER",
                 "strategy": "INTRADAY",
                 "timeframe": "15m",
+                "playbook": playbook_family or "SWEEP_REVERSAL",
                 "ticker": it["ticker"],
                 "symbol": it["symbol"],
+                "sector": it.get("sector"),
                 "instrument_key": it["instrument_key"],
                 "fno_eligible": True,
                 "session_date": it["session_date"],
@@ -169,6 +215,12 @@ class ConsensusArbiter:
                     "vwap": it["vwap"],
                     "pdh": it["pdh"],
                     "pdl": it["pdl"],
+                    "sector_resid_pct": it.get("sector_resid_pct"),
+                    "l5_obi": it.get("l5_obi"),
+                    "l1_spread_bps": it.get("l1_spread_bps"),
+                    "fno_pcr": it.get("fno_pcr"),
+                    "fno_buildup": it.get("fno_buildup"),
+                    "playbook": playbook_family or "SWEEP_REVERSAL",
                     "finbert_badge": "NEUTRAL_CAUSAL",
                 },
                 "exit_plan": exit_plan,
@@ -227,8 +279,9 @@ class ConsensusArbiter:
             cnc_cost_bps = compute_nse_cnc_charges(px, px, sh_fee, True, 1.0)["total_cost_bps"]
             gross_res_bps = float(c.get("qlib_expected_gross_bps", 0.0))
             e_qlib_net_bps = round(gross_res_bps - cnc_cost_bps, 2)
-            # Rank-78% hysteresis holds winners ~2.1 cycles (~42d), amortizing fixed CDSL DP & STT friction
-            e_qlib_amortized_net_bps = round(gross_res_bps + 45.0 - 0.50 * cnc_cost_bps, 2)
+            # Rank-78% hysteresis holds winners ~2.1 cycles (~42d), amortizing CDSL DP & STT friction over empirical baseline drift
+            emp_drift_bps = float(c.get("book1_empirical_drift_bps", 45.0))
+            e_qlib_amortized_net_bps = round(gross_res_bps + emp_drift_bps - 0.50 * cnc_cost_bps, 2)
             q_pct = float(c.get("qlib_pct_rank", 0.50))
             leg_shadow = LegacyPayoffEstimator.score_book1_shadow_telemetry(c)
             sector = str(c.get("sector") or resolve_fno_sector(c.get("symbol", "")))
@@ -279,6 +332,12 @@ class ConsensusArbiter:
                     "sma200": c.get("sma200"),
                     "ret_1d_pct": c.get("ret_1d_pct", 0.0),
                     "rvol_20d": c.get("rvol_20d", 1.0),
+                    "overnight_vs_intraday_20d_pct": c.get("overnight_vs_intraday_20d_pct"),
+                    "sector_resid_mom_6m_pct": c.get("sector_resid_mom_6m_pct"),
+                    "fip_smoothness_60d": c.get("fip_smoothness_60d"),
+                    "up_down_vol_20d": c.get("up_down_vol_20d"),
+                    "fno_pcr": c.get("fno_pcr"),
+                    "fno_buildup": c.get("fno_buildup"),
                     "finbert_badge": finbert_badge,
                 },
                 "exit_plan": exit_plan,

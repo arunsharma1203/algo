@@ -236,23 +236,28 @@ class BaselineEngine:
 
         date_clause_1d = "AND date <= ?" if as_of_date else ""
         params_1d: Tuple = (f"{as_of_date} 23:59:59",) if as_of_date else ()
+        now_ist = datetime.now()
+        today_live_str = now_ist.strftime("%Y-%m-%d")
+        hm_live = now_ist.strftime("%H:%M")
 
         raw_1d: Dict[str, Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
         q1 = f"""
             SELECT ticker, date, open, high, low, close, volume
             FROM ohlcv
-            WHERE timeframe='1d' AND date >= '2023-01-01' AND date < '2026-09-24' {date_clause_1d}
+            WHERE timeframe='1d' AND date >= '2023-01-01' {date_clause_1d}
             ORDER BY ticker, date ASC
         """
         for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(q1, params_1d):
+            d_s = str(dt_s)[:10]
+            if d_s < "1990-01-01":
+                continue
+            if d_s == today_live_str and hm_live < "15:30":
+                continue
             if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
-                raw_1d[sym][str(dt_s)[:10]] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
+                raw_1d[sym][d_s] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
 
-        # Stitch completed 15m sessions >= 2026-09-24 strictly <= as_of_date
+        # Stitch any missing completed 15m sessions >= 2026-09-24 strictly <= as_of_date
         if as_of_date is None or as_of_date >= "2026-09-24":
-            now_ist = datetime.now()
-            today_live_str = now_ist.strftime("%Y-%m-%d")
-            hm_live = now_ist.strftime("%H:%M")
             q15 = f"""
                 SELECT ticker, date, open, high, low, close, volume
                 FROM ohlcv
@@ -266,6 +271,8 @@ class BaselineEngine:
             for (sym, d_s), bls in by_td.items():
                 # Never stitch an active intraday session before 15:30 IST market close into 1d bars
                 if d_s == today_live_str and hm_live < "15:30":
+                    continue
+                if d_s in raw_1d[sym]:
                     continue
                 min_bars_req = 24 if d_s == today_live_str else 15
                 if len(bls) >= min_bars_req:
@@ -322,12 +329,38 @@ class BaselineEngine:
 
             mom_12_1 = (sl[-21]["c"] / sl[-253]["c"] - 1.0) * 100.0
             mom_6_1 = (sl[-21]["c"] / sl[-127]["c"] - 1.0) * 100.0
+            mom_6m_raw = (sl[-6]["c"] / sl[-127]["c"] - 1.0) * 100.0
             ret_20d = (c_now / sl[-21]["c"] - 1.0) * 100.0
             d60 = [(sl[j]["c"] / sl[j - 1]["c"] - 1.0) for j in range(-60, 0) if not sl[j]["sp"]]
             vol60 = (statistics.stdev(d60) * math.sqrt(252.0) * 100.0) if len(d60) >= 10 else 30.0
             sharpe_12_1 = mom_12_1 / max(5.0, vol60)
             hi252 = max(sl[j]["h"] for j in range(-252, 0))
             near_52w = c_now / max(1e-6, hi252)
+
+            # Orthogonal Institutional Factor Family (strictly <= eval_date):
+            # 1) 20D Overnight Institutional Accumulation vs Intraday Retail Drift
+            on_sum, id_sum = 0.0, 0.0
+            up_turn_20, dn_turn_20 = 0.0, 0.0
+            amihud_terms = []
+            for j in range(-20, 0):
+                if sl[j]["sp"] or sl[j]["o"] <= 0 or sl[j - 1]["c"] <= 0 or sl[j]["c"] <= 0:
+                    continue
+                on_sum += math.log(sl[j]["o"] / sl[j - 1]["c"])
+                id_sum += math.log(sl[j]["c"] / sl[j]["o"])
+                if sl[j]["c"] > sl[j - 1]["c"]:
+                    up_turn_20 += sl[j]["turn"]
+                elif sl[j]["c"] < sl[j - 1]["c"]:
+                    dn_turn_20 += sl[j]["turn"]
+                r_abs = abs(sl[j]["c"] / sl[j - 1]["c"] - 1.0)
+                amihud_terms.append(r_abs / max(1.0, sl[j]["turn"] / 1e7))
+            overnight_vs_intraday_20d_pct = (on_sum - id_sum) * 100.0
+            up_down_vol_20d = math.log((up_turn_20 + 1e7) / (dn_turn_20 + 1e7))
+            low_amihud_20d = -(sum(amihud_terms) / len(amihud_terms)) if amihud_terms else 0.0
+
+            # 2) Frog-in-the-Pan (60D signed path smoothness = (%pos - %neg) weighted by gain magnitude consistency)
+            pos60 = sum(1 for r1 in d60 if r1 > 0.0)
+            neg60 = sum(1 for r1 in d60 if r1 < 0.0)
+            fip_smoothness_60d = (pos60 - neg60) / max(1, len(d60))
 
             atr14 = sum(
                 max(sl[j]["h"] - sl[j]["l"], abs(sl[j]["h"] - sl[j - 1]["c"]), abs(sl[j]["l"] - sl[j - 1]["c"]))
@@ -355,9 +388,14 @@ class BaselineEngine:
                 "med_turnover_60d_inr": round(med_turn_60, 0),
                 "mom_12_1_pct": round(mom_12_1, 2),
                 "mom_6_1_pct": round(mom_6_1, 2),
+                "mom_6m_raw_pct": round(mom_6m_raw, 2),
                 "sharpe_12_1": round(sharpe_12_1, 4),
                 "near_52w_ratio": round(near_52w, 4),
                 "pullback_20d_pct": round(-ret_20d, 2),
+                "overnight_vs_intraday_20d_pct": round(overnight_vs_intraday_20d_pct, 3),
+                "fip_smoothness_60d": round(fip_smoothness_60d, 4),
+                "up_down_vol_20d": round(up_down_vol_20d, 4),
+                "low_amihud_20d": round(low_amihud_20d, 6),
                 "vol60_ann_pct": round(vol60, 2),
                 "c_over_sma200_pct": round((c_now / sma200 - 1.0) * 100.0, 2),
                 "sma_alignment_ok": bool(c_now > sma50 and sma50 > sma200),
@@ -366,6 +404,32 @@ class BaselineEngine:
                 "rsi": rsi14,
                 "adx": adx14,
             })
+
+        # Sector-neutralized idiosyncratic 6M momentum + causal F&O cache enrichment
+        sec_moms: Dict[str, List[float]] = defaultdict(list)
+        for c in candidates:
+            sec_moms[c["sector"]].append(c["mom_6m_raw_pct"])
+        sec_mean_mom = {
+            sec: (sum(vals) / len(vals) if len(vals) >= 2 else 0.0)
+            for sec, vals in sec_moms.items()
+        }
+        fno_cache_b1: Dict[str, Tuple[Any, Any]] = {}
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_option_chain_cache'").fetchone():
+                for rf in conn.execute(
+                    "SELECT symbol, pcr, buildup FROM fno_option_chain_cache WHERE substr(fetched_at,1,10) <= ?",
+                    (eval_date,),
+                ).fetchall():
+                    if rf[0]:
+                        fno_cache_b1[str(rf[0]).strip().upper()] = (rf[1], rf[2])
+        except Exception:
+            pass
+        for c in candidates:
+            c["sector_resid_mom_6m_pct"] = round(c["mom_6m_raw_pct"] - sec_mean_mom.get(c["sector"], 0.0), 2)
+            f_inf = fno_cache_b1.get(c["symbol"])
+            if f_inf:
+                c["fno_pcr"] = f_inf[0]
+                c["fno_buildup"] = f_inf[1]
 
         # Compute causal Equal-Weight Market Index vs SMA50 + Breadth50
         midx = [100.0]
@@ -376,6 +440,26 @@ class BaselineEngine:
         mkt_now = midx[-1]
         mkt_sma50 = sum(midx[-50:]) / min(50, len(midx))
         breadth_50 = (sum(b50_latest) / len(b50_latest)) if b50_latest else 0.50
+
+        # Causal FII+DII 5D Net Flow enrichment (%d-%b-%Y converted strictly <= eval_date)
+        fii_dii_5d_net_cr: Optional[float] = None
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='institutional_flows'").fetchone():
+                fl_rows = []
+                for d_raw, f_net, d_net in conn.execute(
+                    "SELECT date, fii_net, dii_net FROM institutional_flows"
+                ).fetchall():
+                    try:
+                        d_iso = datetime.strptime(str(d_raw).strip(), "%d-%b-%Y").strftime("%Y-%m-%d")
+                    except Exception:
+                        d_iso = str(d_raw)[:10]
+                    if d_iso <= eval_date:
+                        fl_rows.append((d_iso, float(f_net or 0.0) + float(d_net or 0.0)))
+                fl_rows.sort(key=lambda x: x[0])
+                if fl_rows:
+                    fii_dii_5d_net_cr = round(sum(x[1] for x in fl_rows[-5:]), 2)
+        except Exception:
+            pass
 
         if mkt_now < mkt_sma50 and breadth_50 < 0.25:
             regime_label, target_slots = "BEAR_CASH_SHIELD", 0
@@ -399,6 +483,7 @@ class BaselineEngine:
                 "max_slots": 8,
                 "mkt_above_sma50": bool(mkt_now >= mkt_sma50),
                 "breadth_above_sma50_pct": round(breadth_50 * 100.0, 1),
+                "fii_dii_5d_net_cr": fii_dii_5d_net_cr,
             },
             "candidates": candidates,
         }
@@ -584,22 +669,33 @@ class BaselineEngine:
 
             # Structural opportunity detection
             sniffer_trigger = None
+            playbook_family = None
             if sh_h >= pdh * 1.0015 and bc < pdh and bc < bo and clv <= 0.30 and rvol >= 1.8:
                 sniffer_trigger = "PDH_FAILED_SWEEP_SELL"
+                playbook_family = "SWEEP_REVERSAL"
             elif sl_l <= pdl * 0.9985 and bc > pdl and bc > bo and clv >= 0.70 and rvol >= 1.8:
                 sniffer_trigger = "PDL_FAILED_SWEEP_BUY"
+                playbook_family = "SWEEP_REVERSAL"
 
+            prev_c = blist_today[-2][5] if len(blist_today) >= 2 else d_o
             orb_trigger = None
-            if "09:45" <= hm <= "11:30" and orb30_h > 0 and rvol >= 1.8:
+            orb_rs_candidate = None
+            if "09:45" <= hm <= "11:45" and orb30_h > 0 and orb30_l < 1e17 and rvol >= 1.8:
                 if bc > orb30_h * 1.001 and bc > vwap and clv >= 0.65:
                     orb_trigger = "ORB30_BREAKOUT_BUY"
+                    if prev_c <= orb30_h * 1.0015 and (bc - orb30_h) <= 0.85 * atr_px and clv >= 0.70 and rvol >= 2.2:
+                        orb_rs_candidate = "ORB30_RS_BREAKOUT_BUY"
                 elif bc < orb30_l * 0.999 and bc < vwap and clv <= 0.35:
                     orb_trigger = "ORB30_BREAKDOWN_SELL"
+                    if prev_c >= orb30_l * 0.9985 and (orb30_l - bc) <= 0.85 * atr_px and clv <= 0.30 and rvol >= 2.2:
+                        orb_rs_candidate = "ORB30_RS_BREAKDOWN_SELL"
 
             bare = sym.replace(".NS", "").replace(".BO", "")
+            sector = resolve_fno_sector(bare)
             raw_items.append({
                 "ticker": sym,
                 "symbol": bare,
+                "sector": sector,
                 "instrument_key": ikey_map.get(bare, ""),
                 "fno_eligible": True,
                 "session_date": session_date,
@@ -631,6 +727,8 @@ class BaselineEngine:
                 "adx": adx14,
                 "liq_1pct_bar_inr": round(0.01 * med_bt, 2),
                 "sniffer_trigger": sniffer_trigger,
+                "playbook_family": playbook_family,
+                "orb_rs_candidate": orb_rs_candidate,
                 "baseline_orb_trigger": orb_trigger,
             })
 
@@ -638,9 +736,84 @@ class BaselineEngine:
         mkt_breadth = (sum(1 for v in mkt_rets if v > 0) / len(mkt_rets)) if mkt_rets else 0.50
         is_sniffer_window = "09:30" <= target_hm <= "12:30"
 
+        # Sector relative strength + trend steamroll veto + causal F&O cache + non-blocking live WS L5 depth
+        sec_rets_grp: Dict[str, List[float]] = defaultdict(list)
         for it in raw_items:
+            sec_rets_grp[it["sector"]].append(it["ret_open_pct"])
+        sec_mean_ret = {
+            sec: (sum(vals) / len(vals) if len(vals) >= 2 else mkt_ret)
+            for sec, vals in sec_rets_grp.items()
+        }
+
+        eval_cutoff_ts = f"{session_date} {target_hm}:59"
+        fno_cache_b2: Dict[str, Tuple[Any, Any]] = {}
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_option_chain_cache'").fetchone():
+                for rf in conn.execute(
+                    "SELECT symbol, pcr, buildup FROM fno_option_chain_cache WHERE fetched_at <= ?",
+                    (eval_cutoff_ts,),
+                ).fetchall():
+                    if rf[0]:
+                        fno_cache_b2[str(rf[0]).strip().upper()] = (rf[1], rf[2])
+        except Exception:
+            pass
+
+        stream_svc = None
+        cached_quote_fn = None
+        if as_of_ts is None:
+            try:
+                from app.data.upstox_stream_service import get_stream_service
+                stream_svc = get_stream_service()
+            except Exception:
+                stream_svc = None
+            try:
+                from app.data.upstox_provider import get_cached_upstox_quote
+                cached_quote_fn = get_cached_upstox_quote
+            except Exception:
+                cached_quote_fn = None
+
+        for it in raw_items:
+            s_ret = sec_mean_ret.get(it["sector"], mkt_ret)
+            s_res = round(it["ret_open_pct"] - s_ret, 3)
             it["mkt_ret_pct"] = round(mkt_ret, 3)
             it["mkt_breadth"] = round(mkt_breadth, 3)
+            it["sec_ret_pct"] = round(s_ret, 3)
+            it["sector_resid_pct"] = s_res
+
+            # Qualify Playbook 2A ORB30 RS breakout/breakdown with sector & breadth leadership
+            orb_c = it.get("orb_rs_candidate")
+            orb_rs_qualified = None
+            if orb_c == "ORB30_RS_BREAKOUT_BUY" and mkt_breadth >= 0.54 and s_ret > 0.05 and it["ret_open_pct"] > s_ret:
+                orb_rs_qualified = orb_c
+            elif orb_c == "ORB30_RS_BREAKDOWN_SELL" and mkt_breadth <= 0.46 and s_ret < -0.05 and it["ret_open_pct"] < s_ret:
+                orb_rs_qualified = orb_c
+            it["orb_rs_trigger"] = orb_rs_qualified
+
+            # Trend steamroll veto for mean-reversion fades against extreme broad momentum
+            trig = it.get("sniffer_trigger")
+            veto = False
+            if trig == "PDH_FAILED_SWEEP_SELL" and mkt_breadth >= 0.72 and mkt_ret >= 0.85:
+                veto = True
+            elif trig == "PDL_FAILED_SWEEP_BUY" and mkt_breadth <= 0.28 and mkt_ret <= -0.85:
+                veto = True
+            it["trend_steamroll_veto"] = veto
+
+            f_inf = fno_cache_b2.get(it["symbol"])
+            if f_inf:
+                it["fno_pcr"] = f_inf[0]
+                it["fno_buildup"] = f_inf[1]
+
+            if as_of_ts is None:
+                ms = stream_svc.get_live_microstructure(it["ticker"]) if stream_svc else None
+                if not ms and cached_quote_fn:
+                    cq = cached_quote_fn(it["ticker"])
+                    if cq and cq.get("has_l1_depth"):
+                        ms = cq
+                if ms:
+                    it["l5_obi"] = ms.get("obi_l5")
+                    it["l1_spread_bps"] = ms.get("spread_bps")
+                    it["l1_is_crossed"] = bool(ms.get("is_crossed_book", False))
+                    it["l1_microprice"] = ms.get("microprice")
 
         return {
             "as_of_ts": f"{session_date} {target_hm}:00",

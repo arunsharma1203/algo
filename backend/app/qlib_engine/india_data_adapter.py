@@ -112,6 +112,7 @@ class IndiaMarketDataAdapter:
                 query = (
                     "SELECT date, open, high, low, close, volume FROM ohlcv "
                     "WHERE (ticker = ? OR ticker = ?) AND (timeframe = '1d' OR timeframe IS NULL) "
+                    "AND date >= '1990-01-01' "
                     "ORDER BY date ASC"
                 )
                 df = pd.read_sql_query(query, conn, params=[raw_ticker, f"{clean_upper}.NS"])
@@ -119,11 +120,15 @@ class IndiaMarketDataAdapter:
                     logger.warning(f"[QlibAdapter] Skipping {raw_ticker}: insufficient bars ({len(df)} < {min_bars})")
                     continue
 
-                df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-                df = df.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
-
+                df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+                df = df.dropna(subset=["date"]).copy()
                 for col in ["open", "high", "low", "close"]:
-                    df[col] = pd.to_numeric(df[col], errors="coerce").ffill().fillna(1.0)
+                    df[col] = pd.to_numeric(df[col], errors="coerce")
+                df = df.dropna(subset=["open", "high", "low", "close"])
+                df = df[(df["close"] > 0) & (df["open"] > 0)].drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
+                if len(df) < min_bars:
+                    logger.warning(f"[QlibAdapter] Skipping {raw_ticker}: insufficient valid bars ({len(df)} < {min_bars})")
+                    continue
                 df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
 
                 date_strs = df["date"].tolist()
@@ -152,13 +157,11 @@ class IndiaMarketDataAdapter:
 
                 df_aligned = df.set_index("date").reindex(expected_dates)
                 for col in ["open", "high", "low", "close"]:
-                    df_aligned[col] = df_aligned[col].ffill().bfill().fillna(1.0)
+                    df_aligned[col] = df_aligned[col].ffill()
                 df_aligned["volume"] = df_aligned["volume"].fillna(0.0)
 
                 typical_price = (df_aligned["high"] + df_aligned["low"] + df_aligned["close"]) / 3.0
-                cum_vol = df_aligned["volume"].cumsum()
-                cum_pv = (typical_price * df_aligned["volume"]).cumsum()
-                df_aligned["vwap"] = np.where(cum_vol > 0, cum_pv / np.maximum(cum_vol, 1e-8), df_aligned["close"])
+                df_aligned["vwap"] = np.where(np.isfinite(typical_price), typical_price, df_aligned["close"])
                 df_aligned["factor"] = 1.0
 
                 sym_dir = os.path.join(self.feat_dir, clean_lower)
@@ -291,7 +294,11 @@ class IndiaMarketDataAdapter:
                             if len(df) < min_bars:
                                 continue
                             for col in ["open", "high", "low", "close"]:
-                                df[col] = pd.to_numeric(df[col], errors="coerce").ffill().fillna(1.0)
+                                df[col] = pd.to_numeric(df[col], errors="coerce")
+                            df = df.dropna(subset=["dt", "open", "high", "low", "close"])
+                            df = df[(df["open"] > 0) & (df["close"] > 0)].reset_index(drop=True)
+                            if len(df) < min_bars:
+                                continue
                             df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
                             time_strs = df["dt"].dt.strftime("%Y-%m-%d %H:%M:%S").tolist()
                             all_timestamps_set.update(time_strs)
@@ -339,7 +346,11 @@ class IndiaMarketDataAdapter:
                         df = df.drop_duplicates(subset=["dt"]).sort_values("dt").reset_index(drop=True)
 
                         for col in ["open", "high", "low", "close"]:
-                            df[col] = pd.to_numeric(df[col], errors="coerce").ffill().fillna(1.0)
+                            df[col] = pd.to_numeric(df[col], errors="coerce")
+                        df = df.dropna(subset=["dt", "open", "high", "low", "close"])
+                        df = df[(df["open"] > 0) & (df["close"] > 0)].reset_index(drop=True)
+                        if len(df) < min_bars:
+                            continue
                         df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
 
                         time_strs = df["dt"].dt.strftime("%Y-%m-%d %H:%M:%S").tolist()
@@ -369,12 +380,13 @@ class IndiaMarketDataAdapter:
 
             df_aligned = df.set_index("dt").reindex(expected_slice)
             for col in ["open", "high", "low", "close"]:
-                df_aligned[col] = df_aligned[col].ffill().bfill().fillna(1.0)
+                df_aligned[col] = df_aligned[col].ffill()
             df_aligned["volume"] = df_aligned["volume"].fillna(0.0)
 
             typical_price = (df_aligned["high"] + df_aligned["low"] + df_aligned["close"]) / 3.0
-            cum_vol = df_aligned["volume"].cumsum()
-            cum_pv = (typical_price * df_aligned["volume"]).cumsum()
+            session_dates = pd.Series(df_aligned.index.date, index=df_aligned.index)
+            cum_vol = df_aligned["volume"].groupby(session_dates).cumsum()
+            cum_pv = (typical_price * df_aligned["volume"]).groupby(session_dates).cumsum()
             df_aligned["vwap"] = np.where(cum_vol > 0, cum_pv / np.maximum(cum_vol, 1e-8), df_aligned["close"])
             df_aligned["factor"] = 1.0
 

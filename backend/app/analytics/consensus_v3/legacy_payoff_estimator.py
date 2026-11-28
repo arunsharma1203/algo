@@ -19,7 +19,7 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.analytics.consensus_v3.baseline_engine import load_fno_eligible_set
+from app.analytics.consensus_v3.baseline_engine import load_fno_eligible_set, resolve_fno_sector
 from app.analytics.consensus_v3.math_and_costs import (
     RegularizedBoostedStumpPAV,
     compute_nse_mis_charges,
@@ -41,6 +41,7 @@ LEGACY_INDEPENDENT_FEATURES = [
     "COUNTER_GAP_PCT",
     "ALIGNED_MKT_RET",
     "ALIGNED_MKT_BREADTH_CENTERED",
+    "ALIGNED_SECTOR_RESID",
 ]
 
 
@@ -176,7 +177,7 @@ class LegacyPayoffEstimator:
         dstats: Dict[Tuple[str, int], Dict[str, Any]] = {}
         syms_on_d: Dict[int, List[str]] = defaultdict(list)
         for di, d_s in enumerate(vdays):
-            for sym in fno_set:
+            for sym in sorted(fno_set):
                 bls = bars_td.get((sym, d_s))
                 if not bls:
                     continue
@@ -193,21 +194,30 @@ class LegacyPayoffEstimator:
                 dstats[(sym, di)] = {"high": dh, "low": dl, "close": bls[-1][4], "rng": (dh - dl) / do * 100.0, "turn": tt, "cvm": cvm, "btm": btm}
 
         eval_hms = {"09:30", "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15", "11:30", "11:45", "12:00", "12:15", "12:30"}
-        Xl: List[List[float]] = []
-        yl: List[int] = []
-        win_bps, loss_bps, mae_bps_list = [], [], []
+        by_di_rows: Dict[int, List[Tuple[List[float], int, float, float]]] = defaultdict(list)
 
         for di in range(15, len(vdays)):
             d_s = vdays[di]
             hm_rets: Dict[str, List[float]] = defaultdict(list)
+            sec_hm_rets: Dict[Tuple[str, str], List[float]] = defaultdict(list)
             for sym in syms_on_d[di]:
+                bare = sym.replace(".NS", "").replace(".BO", "")
+                sec = resolve_fno_sector(bare)
                 bls = bars_td[(sym, d_s)]
                 do = bls[0][1]
                 for b in bls:
-                    hm_rets[b[0]].append((b[4] - do) / do * 100.0)
+                    r_o = (b[4] - do) / do * 100.0
+                    hm_rets[b[0]].append(r_o)
+                    sec_hm_rets[(sec, b[0])].append(r_o)
             pit_mkt = {hm: (sum(vs) / len(vs), sum(1 for v in vs if v > 0) / len(vs)) for hm, vs in hm_rets.items() if vs}
+            pit_sec = {
+                k: (sum(vs) / len(vs) if len(vs) >= 2 else pit_mkt.get(k[1], (0.0, 0.50))[0])
+                for k, vs in sec_hm_rets.items()
+            }
 
             for sym in syms_on_d[di]:
+                bare = sym.replace(".NS", "").replace(".BO", "")
+                sec = resolve_fno_sector(bare)
                 h15 = [dstats[(sym, j)] for j in range(di - 15, di) if (sym, j) in dstats]
                 if len(h15) < 8:
                     continue
@@ -255,24 +265,48 @@ class LegacyPayoffEstimator:
                         continue
                     net_bps, mae_bps = out
                     mr, madv = pit_mkt.get(hm, (0.0, 0.50))
-                    # Strictly 7 causal stock/regime features — ZERO Qlib inputs!
-                    Xl.append([rvol, adr, clv_al, -dsgn * vwap_atr, -dsgn * gap_pct, dsgn * mr, dsgn * (madv - 0.50)])
-                    mae_bps_list.append(mae_bps)
-                    if net_bps > 0.0:
-                        yl.append(1)
-                        win_bps.append(net_bps)
-                    else:
-                        yl.append(0)
-                        loss_bps.append(net_bps)
+                    sec_r = pit_sec.get((sec, hm), mr)
+                    sec_resid = ((bc - do) / do * 100.0) - sec_r
+                    # Strictly 8 causal stock/sector/regime features — ZERO Qlib inputs!
+                    fv = [rvol, adr, clv_al, -dsgn * vwap_atr, -dsgn * gap_pct, dsgn * mr, dsgn * (madv - 0.50), dsgn * sec_resid]
+                    yb = 1 if net_bps > 0.0 else 0
+                    by_di_rows[di].append((fv, yb, net_bps, mae_bps))
 
-        clf = RegularizedBoostedStumpPAV(n_trees=8, lr=0.10, min_leaf=30)
-        clf.fit(Xl, yl)
+        eval_dis = sorted(by_di_rows.keys())
+        if len(eval_dis) >= 6:
+            sp = max(3, int(0.75 * len(eval_dis)))
+            tr_dis = eval_dis[:sp]
+            val_dis = eval_dis[sp + 1:]  # >= 1 full session embargo
+        else:
+            tr_dis = eval_dis
+            val_dis = []
+
+        tr_rows = [row for d in tr_dis for row in by_di_rows[d]]
+        val_rows = [row for d in val_dis for row in by_di_rows[d]]
+
+        X_tr = [r[0] for r in tr_rows]
+        y_tr = [r[1] for r in tr_rows]
+        X_val = [r[0] for r in val_rows]
+        y_val = [r[1] for r in val_rows]
+
+        clf = RegularizedBoostedStumpPAV(n_trees=12, lr=0.12, min_leaf=25, max_splits_per_feature=2)
+        clf.fit(X_tr, y_tr, X_val=X_val if len(val_rows) >= 20 else None, y_val=y_val if len(val_rows) >= 20 else None)
+
+        cal_rows = val_rows if len(val_rows) >= 20 else tr_rows
+        win_bps = [r[2] for r in cal_rows if r[2] > 0.0]
+        loss_bps = [r[2] for r in cal_rows if r[2] <= 0.0]
+        mae_bps_list = [r[3] for r in cal_rows]
         m_win = (sum(win_bps) / len(win_bps)) if win_bps else 75.0
         m_loss = (sum(loss_bps) / len(loss_bps)) if loss_bps else -60.0
         m_mae = (sum(mae_bps_list) / len(mae_bps_list)) if mae_bps_list else 48.0
 
+        val_brier = None
+        if len(val_rows) >= 20:
+            errs = [(clf.predict_proba(r[0]) - float(r[1])) ** 2 for r in val_rows]
+            val_brier = round(sum(errs) / len(errs), 4)
+
         core = {
-            "model_id": "legacy_v3_book2_15m_independent_stump_pav",
+            "model_id": "legacy_v3_1_book2_15m_independent_stump_pav",
             "declared_horizon": "ENTRY_TO_1515_IST_SQUAREOFF",
             "qlib_inputs_used": 0,
             "incremental_value_role_book2": "ACTIVE_RETAINED",
@@ -281,7 +315,12 @@ class LegacyPayoffEstimator:
             "mean_win_net_bps": round(m_win, 3),
             "mean_loss_net_bps": round(m_loss, 3),
             "mean_mae_bps": round(m_mae, 3),
-            "train_samples": len(Xl),
+            "pav_source": clf.pav_source,
+            "feature_split_counts": {LEGACY_INDEPENDENT_FEATURES[int(k)]: v for k, v in clf.feature_split_counts.items() if int(k) < len(LEGACY_INDEPENDENT_FEATURES)},
+            "val_brier_score": val_brier,
+            "embargo_sessions": 1 if len(val_rows) >= 20 else 0,
+            "train_samples": len(tr_rows),
+            "val_samples": len(val_rows),
             "max_train_date": vdays[-1] if vdays else (max_train_date or ""),
             "classifier": clf.to_dict(),
         }
@@ -306,6 +345,9 @@ class LegacyPayoffEstimator:
             dsgn * float(item.get("mkt_ret_pct", 0.0)),
             dsgn * (float(item.get("mkt_breadth", 0.50)) - 0.50),
         ]
+        n_feats = len(art.get("features") or [])
+        if n_feats >= 8 or (clf.stumps and max(t[0] for t in clf.stumps) >= 7):
+            fv.append(dsgn * float(item.get("sector_resid_pct", 0.0)))
         p_win = clf.predict_proba(fv)
         m_win = float(art.get("mean_win_net_bps", 75.0))
         m_loss = float(art.get("mean_loss_net_bps", -60.0))
