@@ -7,6 +7,7 @@ from typing import Dict, Any, List, Optional
 import pandas as pd
 import ta
 
+from app.analytics.consensus_v3.math_and_costs import is_complete_nse_15m_session
 from app.data.validator import MarketDataValidator
 
 logger = logging.getLogger(__name__)
@@ -529,13 +530,14 @@ class HistoricalDataLayer:
     def rollup_completed_sessions_from_15m(
         cls,
         db_path: Optional[str] = None,
-        min_bars_per_session: int = 20,
+        min_bars_per_session: int = 24,
         now_dt: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """
-        Purges corrupt pre-1990 (e.g. 1970-01-01) daily rows and causally synthesizes missing
-        completed EOD `1d` bars strictly from complete `15m` market sessions (`>= min_bars_per_session`,
-        `first_hm <= 09:45`, `last_hm >= 15:00`, date <= max_completed_date).
+        Purges corrupt pre-1990 (e.g. 1970-01-01) daily rows and previously synthesized
+        incomplete `upstox_15m_eod_rollup` daily rows, then causally synthesizes missing
+        completed EOD `1d` bars strictly from complete regular NSE `15m` sessions
+        (`09:15..15:15`, `>= 24` unique slots, `date <= max_completed_date`).
         Uses `INSERT OR IGNORE` so authoritative historical `1d` bars are never overwritten.
         """
         target_db = db_path if db_path is not None else get_db_path()
@@ -548,6 +550,8 @@ class HistoricalDataLayer:
         else:
             max_completed_date = (ref_now - timedelta(days=1)).strftime("%Y-%m-%d")
 
+        effective_min_bars = max(24, int(min_bars_per_session))
+
         conn = sqlite3.connect(target_db, timeout=30.0)
         try:
             conn.execute("PRAGMA busy_timeout = 15000;")
@@ -558,6 +562,47 @@ class HistoricalDataLayer:
             )
             corrupt_deleted = int(cur_del.rowcount or 0)
 
+            # Purge previously synthesized incomplete/future `upstox_15m_eod_rollup` rows
+            # without touching authoritative `1d` vendor rows (`yfinance`, `upstox`, etc.).
+            incomplete_purged = 0
+            cur_purge = conn.execute(
+                """
+                DELETE FROM ohlcv
+                WHERE timeframe = '1d'
+                  AND source = 'upstox_15m_eod_rollup'
+                  AND rowid IN (
+                      SELECT r.rowid
+                      FROM ohlcv r
+                      LEFT JOIN (
+                          SELECT ticker,
+                                 substr(date, 1, 10) AS d,
+                                 COUNT(DISTINCT substr(date, 12, 5)) AS cnt,
+                                 MIN(substr(date, 12, 5)) AS fhm,
+                                 MAX(substr(date, 12, 5)) AS lhm
+                          FROM ohlcv
+                          WHERE timeframe = '15m'
+                            AND substr(date, 12, 5) >= '09:15'
+                            AND substr(date, 12, 5) <= '15:15'
+                            AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND high >= low
+                          GROUP BY ticker, substr(date, 1, 10)
+                      ) s
+                        ON r.ticker = s.ticker
+                       AND substr(r.date, 1, 10) = s.d
+                      WHERE r.timeframe = '1d'
+                        AND r.source = 'upstox_15m_eod_rollup'
+                        AND (
+                            substr(r.date, 1, 10) > ?
+                            OR s.cnt IS NULL
+                            OR s.cnt < ?
+                            OR s.fhm != '09:15'
+                            OR s.lhm != '15:15'
+                        )
+                  )
+                """,
+                (max_completed_date, effective_min_bars),
+            )
+            incomplete_purged = int(cur_purge.rowcount or 0)
+
             rows_15m = conn.execute(
                 """
                 SELECT ticker, date, open, high, low, close, volume
@@ -565,6 +610,8 @@ class HistoricalDataLayer:
                 WHERE timeframe = '15m'
                   AND date >= '2026-09-20'
                   AND substr(date, 1, 10) <= ?
+                  AND substr(date, 12, 5) >= '09:15'
+                  AND substr(date, 12, 5) <= '15:15'
                   AND (ticker LIKE '%.NS' OR ticker LIKE '%.BO' OR ticker IN ('^NSEI', '^INDIAVIX'))
                 ORDER BY ticker ASC, date ASC
                 """,
@@ -578,29 +625,30 @@ class HistoricalDataLayer:
                 ).fetchall()
             )
 
-            groups: Dict[tuple, List[tuple]] = {}
+            groups: Dict[tuple, Dict[str, tuple]] = {}
             for ticker, dt_s, op, hi, lo, cl, vol in rows_15m:
                 if not dt_s or len(str(dt_s)) < 16:
                     continue
                 if any(x is None or float(x) <= 0.0 for x in (op, hi, lo, cl)):
                     continue
+                if float(hi) < float(lo):
+                    continue
                 d_day = str(dt_s)[:10]
                 if (ticker, d_day) in existing_1d:
                     continue
-                groups.setdefault((ticker, d_day), []).append(
-                    (str(dt_s)[11:16], float(op), float(hi), float(lo), float(cl), float(vol or 0.0))
+                hm = str(dt_s)[11:16]
+                groups.setdefault((ticker, d_day), {})[hm] = (
+                    hm, float(op), float(hi), float(lo), float(cl), float(vol or 0.0)
                 )
 
-            now_iso = datetime.now().isoformat()
+            now_iso = _now_ist_naive().strftime("%Y-%m-%d %H:%M:%S")
             to_insert = []
             updated_tickers = set()
-            for (ticker, d_day), bars in groups.items():
-                if len(bars) < min_bars_per_session:
+            for (ticker, d_day), slot_map in groups.items():
+                hms_sorted = sorted(slot_map.keys())
+                if not is_complete_nse_15m_session(hms_sorted, min_unique_slots=effective_min_bars):
                     continue
-                first_hm = bars[0][0]
-                last_hm = bars[-1][0]
-                if first_hm > "09:45" or last_hm < "15:00":
-                    continue
+                bars = [slot_map[hm] for hm in hms_sorted]
                 sess_open = bars[0][1]
                 sess_high = max(b[2] for b in bars)
                 sess_low = min(b[3] for b in bars)
@@ -639,6 +687,7 @@ class HistoricalDataLayer:
                 "status": "OK",
                 "max_completed_date": max_completed_date,
                 "corrupt_rows_deleted": corrupt_deleted,
+                "incomplete_rollup_rows_purged": incomplete_purged,
                 "rows_inserted": rows_inserted,
                 "tickers_updated": len(updated_tickers),
                 "max_1d_date": max_1d_after,

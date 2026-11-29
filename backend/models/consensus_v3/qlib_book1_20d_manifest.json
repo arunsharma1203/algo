@@ -11,31 +11,32 @@
   ],
   "l2_penalty": 3000.0,
   "weights": [
-    0.001691,
-    0.162192,
-    0.06507,
-    0.121908,
-    -0.243689,
-    -0.107217
+    0.001827,
+    0.184975,
+    0.058569,
+    0.125757,
+    -0.249544,
+    -0.110301
   ],
   "ols_intercept_pct": 0.0,
-  "ols_slope": 1.05291,
+  "ols_slope": 1.124708,
   "ols_calibration_source": "HELD_OUT_VALIDATION_22D_EMBARGO_SHRUNK",
   "embargo_trading_days": 22,
-  "val_rank_ic": 0.0111,
+  "val_rank_ic": 0.0184,
   "train_ew_20d_drift_bps": 60.0,
-  "inner_train_samples": 51647,
-  "val_samples": 11281,
-  "train_samples": 63593,
+  "inner_train_samples": 50311,
+  "val_samples": 11520,
+  "train_samples": 62499,
   "train_date_range": [
     "2019-01-14",
-    "2025-04-09"
+    "2025-02-07"
   ],
   "val_date_range": [
-    "2025-05-20",
-    "2026-10-23"
+    "2025-03-18",
+    "2026-08-20"
   ],
-  "max_train_date": "2026-11-27",
-  "artifact_sha256": "9c61ee7dc6fd885bb13fdbb29939f0f3c8de8fb62bc94e027cff4ddc7c64c848",
-  "trained_at": "2026-11-28T22:10:36.099106"
+  "max_train_date": "2026-09-23",
+  "valid_oos_from_date": "2026-09-24",
+  "artifact_sha256": "d49fe91b9edf2359c7cf82297ffed73542e853ce66fa3d815ac88a2febade60e",
+  "trained_at": "2026-11-29T10:33:51.194345"
 }

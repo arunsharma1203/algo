@@ -36,6 +36,34 @@ def compute_whole_shares(
     return max(0, int(eff_budget // float(price_inr)))
 
 
+def is_complete_nse_15m_session(
+    hms: Sequence[str],
+    min_unique_slots: int = 24,
+) -> bool:
+    """
+    Validates whether a set of `15m` bar timestamps (`HH:MM`) forms a genuine complete
+    regular NSE trading session (`09:15` open bar through `15:15` close bar, `>= 24` unique
+    regular 15m slots out of the standard `25`). Rejects partial captures, late starts,
+    early disconnects, half-days, and special Muhurat sessions (`2026-11-08`) from
+    synthesizing or stitching fake daily `1d` OHLCV candles.
+    """
+    if not hms:
+        return False
+    req_slots = max(24, int(min_unique_slots))
+    valid_slots_set = set()
+    for s in hms:
+        if not s:
+            continue
+        st = str(s).strip()
+        hm = st[11:16] if (len(st) >= 16 and st[4:5] == "-" and st[7:8] == "-") else st[:5]
+        if "09:15" <= hm <= "15:15":
+            valid_slots_set.add(hm)
+    valid_slots = sorted(valid_slots_set)
+    if len(valid_slots) < req_slots:
+        return False
+    return valid_slots[0] == "09:15" and valid_slots[-1] == "15:15"
+
+
 def compute_nse_mis_charges(
     entry_px: float,
     exit_px: float,

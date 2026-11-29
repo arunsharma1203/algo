@@ -4,31 +4,46 @@ Layer 6B — Multiplicity-Logged Chronological Out-of-Sample & Walk-Forward Audi
 Strictly obeys `.agents/rules/no-data-leakage.md`:
   - Opens canonical SQLite read-only (`uri=True`, `?mode=ro`).
   - Uses strictly chronological Train -> Horizon Embargo -> Held-Out Validation -> Untouched OOS folds.
-  - Imports production `BaselineEngine`, `QlibHorizonForecaster`, `LegacyPayoffEstimator`,
-    `ConsensusArbiter`, `ExitController`, `compute_nse_cnc_charges`, `compute_nse_mis_charges`,
-    and `round_nse_eq_tick` directly (zero re-typed math or gating logic).
-  - Logs exact total candidate trials (`n_trials_logged`) and fails closed on non-positive OOS edge.
+  - Drives BOTH Book 1 (`20d` CNC) and Book 2 (`15m` MIS) historical simulations directly through
+    the exact production `ConsensusArenaExecutionBridge` execution & reconciliation methods
+    (guaranteeing `₹0.00` Sim-vs-Prod execution parity drift).
+  - Decomposes matched-opportunity Legacy value on the exact uncensored Qlib candidate cohort (`Ω_qlib`)
+    into pure selection skill vs. trade-count abstention, with Monte Carlo permutation `p`-value.
 """
 
 import json
 import math
 import os
+import random
 import sqlite3
 import statistics
 import tempfile
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.analytics.consensus_v3 import resolve_v3_db_path
-from app.analytics.consensus_v3.baseline_engine import BaselineEngine, load_fno_eligible_set, resolve_fno_sector
+from app.analytics.consensus_v3.arena_execution_bridge import (
+    DAILY_LOSS_HALT_FRACTION,
+    MODE_BOOK1_SWING_CNC,
+    MODE_DUAL_FUNDED_ARENA,
+    ConsensusArenaExecutionBridge,
+    init_consensus_v3_tables,
+)
+from app.analytics.consensus_v3.baseline_engine import (
+    BaselineEngine,
+    load_fno_eligible_set,
+    resolve_fno_sector,
+)
 from app.analytics.consensus_v3.consensus_arbiter import ConsensusArbiter, ExitController
 from app.analytics.consensus_v3.legacy_payoff_estimator import LegacyPayoffEstimator
 from app.analytics.consensus_v3.math_and_costs import (
     compute_nse_cnc_charges,
     compute_nse_mis_charges,
+    compute_whole_shares,
     cs_zscore,
     fit_ols_1d,
+    is_complete_nse_15m_session,
     round_nse_eq_tick,
     solve_ridge,
 )
@@ -43,41 +58,75 @@ def _ro_sqlite(db_path: str) -> sqlite3.Connection:
 
 def _build_indexed_fno_memory_conn(ro_conn: sqlite3.Connection) -> sqlite3.Connection:
     """
-    Copies F&O-181 1d (>=2018-01-01) and 15m bars once from read-only market_data.db into an
-    indexed SQLite :memory: connection so chronological walk-forward runs in ~15s instead of
-    scanning 2.5GB SQLite 1,000+ times. Production code still executes verbatim!
+    Copies F&O-181 1d (>=2018-01-01) and 15m bars (excluding any unpurged incomplete rollup rows)
+    plus `fno_option_chain_cache` into an indexed in-memory SQLite connection and initializes all
+    `consensus_v3_*` production execution tables directly on it.
     """
     mem = sqlite3.connect(":memory:")
     mem.row_factory = sqlite3.Row
     mem.execute("CREATE TABLE fno_universe_cache (symbol TEXT PRIMARY KEY);")
-    mem.execute("CREATE TABLE ohlcv (ticker TEXT, date TEXT, timeframe TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL);")
+    mem.execute(
+        "CREATE TABLE ohlcv (ticker TEXT, date TEXT, timeframe TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL, source TEXT);"
+    )
     fno_syms = [r[0] for r in ro_conn.execute("SELECT symbol FROM fno_universe_cache").fetchall() if r[0]]
     mem.executemany("INSERT INTO fno_universe_cache VALUES (?)", [(s,) for s in fno_syms])
 
-    fno_tickers = []
-    for s in fno_syms:
-        fno_tickers.append(s if s.endswith((".NS", ".BO")) else f"{s}.NS")
-    ph = ",".join("?" for _ in fno_tickers)
-    rows_1d = ro_conn.execute(
-        f"SELECT ticker, date, timeframe, open, high, low, close, volume FROM ohlcv "
-        f"WHERE ticker IN ({ph}) AND timeframe = '1d' AND date >= '2018-01-01'",
-        fno_tickers,
-    ).fetchall()
-    rows_15m = ro_conn.execute(
-        f"SELECT ticker, date, timeframe, open, high, low, close, volume FROM ohlcv "
-        f"WHERE ticker IN ({ph}) AND timeframe = '15m'",
-        fno_tickers,
-    ).fetchall()
-    mem.executemany(
-        "INSERT INTO ohlcv VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]) for r in rows_1d],
-    )
-    mem.executemany(
-        "INSERT INTO ohlcv VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]) for r in rows_15m],
-    )
+    fno_tickers = [s if s.endswith((".NS", ".BO")) else f"{s}.NS" for s in fno_syms]
+    if fno_tickers:
+        ro_cols = {r[1] for r in ro_conn.execute("PRAGMA table_info(ohlcv)").fetchall()}
+        src_expr = "COALESCE(source, '')" if "source" in ro_cols else "''"
+        ph = ",".join("?" for _ in fno_tickers)
+
+        rows_15m = ro_conn.execute(
+            f"SELECT ticker, date, timeframe, open, high, low, close, volume, {src_expr} FROM ohlcv "
+            f"WHERE ticker IN ({ph}) AND timeframe = '15m'",
+            fno_tickers,
+        ).fetchall()
+
+        complete_15m_days = set()
+        slots_by_td: Dict[Tuple[str, str], set] = defaultdict(set)
+        for r in rows_15m:
+            ds = str(r[1])
+            if len(ds) >= 16 and "09:15" <= ds[11:16] <= "15:15":
+                slots_by_td[(r[0], ds[:10])].add(ds[11:16])
+        for (tk, d_s), sset in slots_by_td.items():
+            if is_complete_nse_15m_session(sorted(sset)):
+                complete_15m_days.add((tk, d_s))
+
+        rows_1d = ro_conn.execute(
+            f"SELECT ticker, date, timeframe, open, high, low, close, volume, {src_expr} FROM ohlcv "
+            f"WHERE ticker IN ({ph}) AND timeframe = '1d' AND date >= '2018-01-01'",
+            fno_tickers,
+        ).fetchall()
+        clean_1d = [
+            (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8])
+            for r in rows_1d
+            if str(r[8] or "") != "upstox_15m_eod_rollup" or (r[0], str(r[1])[:10]) in complete_15m_days
+        ]
+        mem.executemany("INSERT INTO ohlcv VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", clean_1d)
+        mem.executemany(
+            "INSERT INTO ohlcv VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]) for r in rows_15m],
+        )
+
     mem.execute("CREATE INDEX idx_mem_tf_date_t ON ohlcv(timeframe, date, ticker);")
     mem.execute("CREATE INDEX idx_mem_tf_t_date ON ohlcv(timeframe, ticker, date);")
+    mem.execute("CREATE INDEX idx_mem_t_tf_subd ON ohlcv(ticker, timeframe, substr(date,1,10), date);")
+
+    if ro_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_option_chain_cache'").fetchone():
+        fno_cols = [r[1] for r in ro_conn.execute("PRAGMA table_info(fno_option_chain_cache)").fetchall()]
+        col_defs = ", ".join(f"{c} TEXT" if c not in ("pcr", "spot_price", "max_pain", "epoch_fetched", "is_live_nse", "atm_strike") else f"{c} REAL" for c in fno_cols)
+        mem.execute(f"CREATE TABLE fno_option_chain_cache ({col_defs});")
+        rows_fno = ro_conn.execute(f"SELECT {', '.join(fno_cols)} FROM fno_option_chain_cache").fetchall()
+        if rows_fno:
+            qmarks = ", ".join("?" for _ in fno_cols)
+            mem.executemany(
+                f"INSERT INTO fno_option_chain_cache ({', '.join(fno_cols)}) VALUES ({qmarks})",
+                [tuple(r) for r in rows_fno],
+            )
+    init_consensus_v3_tables(conn=mem)
+    mem.execute("CREATE INDEX IF NOT EXISTS idx_mem_v3pos_sid_st ON consensus_v3_positions(session_id, status);")
+    mem.execute("CREATE INDEX IF NOT EXISTS idx_mem_v3pend_sid_st ON consensus_v3_pending_orders(session_id, status);")
     mem.commit()
     return mem
 
@@ -113,8 +162,35 @@ def _load_daily_panel(conn: sqlite3.Connection) -> Tuple[List[str], Dict[str, Di
         "WHERE timeframe='1d' AND date >= '2018-01-01' ORDER BY ticker, date ASC"
     ):
         d_s = str(dt_s)[:10]
+        if d_s < "1990-01-01":
+            continue
         if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
             raw_1d[sym][d_s] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
+
+    # Stitch missing complete regular post-2026-09-24 15m sessions so recent months match production BaselineEngine
+    by_td: Dict[Tuple[str, str], Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
+    for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(
+        "SELECT ticker, date, open, high, low, close, volume FROM ohlcv "
+        "WHERE timeframe='15m' AND date >= '2026-09-24' "
+        "AND substr(date,12,5) >= '09:15' AND substr(date,12,5) <= '15:15' "
+        "ORDER BY ticker, date ASC"
+    ):
+        if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
+            s_str = str(dt_s)
+            by_td[(sym, s_str[:10])][s_str[11:16]] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
+    for (sym, d_s), slot_map in by_td.items():
+        if d_s in raw_1d[sym]:
+            continue
+        hms_sorted = sorted(slot_map.keys())
+        if is_complete_nse_15m_session(hms_sorted):
+            bls = [slot_map[hm] for hm in hms_sorted]
+            raw_1d[sym][d_s] = (
+                bls[0][0],
+                max(x[1] for x in bls),
+                min(x[2] for x in bls),
+                bls[-1][3],
+                sum(x[4] for x in bls),
+            )
 
     dcnt: Dict[str, int] = defaultdict(int)
     for dm in raw_1d.values():
@@ -124,26 +200,16 @@ def _load_daily_panel(conn: sqlite3.Connection) -> Tuple[List[str], Dict[str, Di
     return vdays, raw_1d
 
 
-def _simulate_book1_window(
-    conn: sqlite3.Connection,
+def _precompute_book1_daily_snapshots(
     vdays: List[str],
     raw_1d: Dict[str, Dict[str, Tuple[float, float, float, float, float]]],
-    start_date: str,
-    end_date: str,
-    mode: str,
-    qlib_artifact: Optional[Dict[str, Any]] = None,
-    capital_inr: float = 400000.0,
-) -> Dict[str, Any]:
+) -> Tuple[Dict[int, Dict[str, Any]], Dict[int, List[float]]]:
     """
-    Simulates Book 1 Cash CNC (1.0x) on `vdays in [start_date, end_date]` strictly point-in-time:
-      - Decisions made at close[t], fills executed at open[t+1] (zero lookahead fill!)
-      - Exact compute_nse_cnc_charges() statutory fees + slippage
-      - Scheduled 20-trading-day rebalance + Rank >= 78% hysteresis + Macro Exposure Shield
-      - Max 2 positions per sector (at 8 slots)
+    Pre-computes strictly causal point-in-time Book-1 snapshots at close `vdays[di]` once across all days,
+    preserving exact `BaselineEngine.build_book1_20d_snapshot` formulas and universe eligibility rules.
     """
     d2i = {d: i for i, d in enumerate(vdays)}
     sym_series: Dict[str, List[Dict[str, Any]]] = {}
-    sym_by_di: Dict[str, Dict[int, Dict[str, Any]]] = {}
     ew_rets_by_di: Dict[int, List[float]] = defaultdict(list)
 
     for sym, dm in raw_1d.items():
@@ -151,7 +217,6 @@ def _simulate_book1_window(
         sec = resolve_fno_sector(bare)
         sl = []
         seg = 0
-        di_map = {}
         for d_s in sorted(dm.keys()):
             if d_s not in d2i:
                 continue
@@ -162,13 +227,9 @@ def _simulate_book1_window(
                 seg = len(sl)
             if sl and not isp:
                 ew_rets_by_di[di].append((bc - sl[-1]["c"]) / sl[-1]["c"] * 100.0)
-            rec = {"d": d_s, "di": di, "o": bo, "h": bh, "l": bl, "c": bc, "turn": bc * bv, "sp": isp, "segl": len(sl) - seg, "sec": sec}
-            di_map[di] = rec
-            sl.append(rec)
+            sl.append({"d": d_s, "di": di, "o": bo, "h": bh, "l": bl, "c": bc, "v": bv, "turn": bc * bv, "sp": isp, "segl": len(sl) - seg, "sec": sec})
         sym_series[sym] = sl
-        sym_by_di[sym] = di_map
 
-    # Build EW index for Macro Shield strictly incrementally
     midx_by_di: Dict[int, float] = {}
     midx_vals: List[float] = []
     for di in range(len(vdays)):
@@ -180,48 +241,15 @@ def _simulate_book1_window(
         midx_vals.append(cur_m)
         midx_by_di[di] = cur_m
 
-    eval_indices = [i for i, d in enumerate(vdays) if start_date <= d <= end_date and i >= 260 and i + 1 < len(vdays)]
-    if not eval_indices:
-        return {"ret_pct": 0.0, "net_pnl_inr": 0.0, "max_dd_pct": 0.0, "pf": 0.0, "trades": 0}
-
-    # Equal-Weight benchmark over exact window
-    if mode == "EW_BENCHMARK":
-        eq = capital_inr
-        curve = [eq]
-        for di in eval_indices:
-            rs = ew_rets_by_di.get(di + 1, [])
-            r = (sum(rs) / len(rs)) if rs else 0.0
-            eq *= (1.0 + r / 100.0)
-            curve.append(eq)
-        return {
-            "mode": mode,
-            "ret_pct": round((eq - capital_inr) / capital_inr * 100.0, 2),
-            "net_pnl_inr": round(eq - capital_inr, 2),
-            "max_dd_pct": _max_dd_pct(curve),
-            "pf": 0.0,
-            "trades": 0,
-            "days": len(eval_indices),
-        }
-
-    # Index lookup per sym position in sym_series
     sym_idx_at_di: Dict[Tuple[str, int], int] = {}
     for sym, sl in sym_series.items():
         for k, r in enumerate(sl):
             sym_idx_at_di[(sym, r["di"])] = k
 
-    cash = capital_inr
-    positions: Dict[str, Dict[str, Any]] = {}  # sym -> {shares, entry_px, sector, peak_c}
-    last_reb_di: Optional[int] = None
-    curve: List[float] = [capital_inr]
-    trade_pnls: List[float] = []
-    forecaster = QlibHorizonForecaster(model_dir=tempfile.gettempdir())
-
-    for di in eval_indices:
-        next_di = di + 1
-
-        # Build point-in-time snapshot at close[di]
-        cands = []
-        b50 = []
+    snap_by_di: Dict[int, Dict[str, Any]] = {}
+    for di in range(255, len(vdays)):
+        cands: List[Dict[str, Any]] = []
+        b50: List[float] = []
         for sym, sl in sym_series.items():
             k = sym_idx_at_di.get((sym, di))
             if k is None or k < 255 or sl[k]["segl"] < 255:
@@ -262,24 +290,63 @@ def _simulate_book1_window(
             neg60 = sum(1 for r1 in d60 if r1 < 0.0)
             fip60 = (pos60 - neg60) / max(1, len(d60))
 
+            # Causal 14d RSI, ATR%, ADX, 1d ret, and 20d RVOL matching BaselineEngine telemetry contracts
+            gains14, losses14, trs14, dm_p14, dm_m14 = [], [], [], [], []
+            for j in range(max(1, k - 13), k + 1):
+                dc = sl[j]["c"] - sl[j - 1]["c"]
+                gains14.append(max(0.0, dc))
+                losses14.append(max(0.0, -dc))
+                tr = max(
+                    sl[j]["h"] - sl[j]["l"],
+                    abs(sl[j]["h"] - sl[j - 1]["c"]),
+                    abs(sl[j]["l"] - sl[j - 1]["c"]),
+                )
+                trs14.append(tr)
+                up_m = sl[j]["h"] - sl[j - 1]["h"]
+                dn_m = sl[j - 1]["l"] - sl[j]["l"]
+                dm_p14.append(up_m if up_m > dn_m and up_m > 0.0 else 0.0)
+                dm_m14.append(dn_m if dn_m > up_m and dn_m > 0.0 else 0.0)
+            ag14 = sum(gains14) / max(1, len(gains14))
+            al14 = sum(losses14) / max(1, len(losses14))
+            rsi14 = 100.0 if al14 <= 1e-9 and ag14 > 0.0 else (100.0 - 100.0 / (1.0 + ag14 / max(1e-9, al14)))
+            atr14 = sum(trs14) / max(1, len(trs14))
+            atr_pct14 = (atr14 / max(1e-6, c_now)) * 100.0
+            sum_tr14 = max(1e-6, sum(trs14))
+            di_p = 100.0 * sum(dm_p14) / sum_tr14
+            di_m = 100.0 * sum(dm_m14) / sum_tr14
+            adx14 = (100.0 * abs(di_p - di_m) / max(1e-6, di_p + di_m))
+            ret_1d = ((c_now / sl[k - 1]["c"]) - 1.0) * 100.0 if sl[k - 1]["c"] > 0 else 0.0
+            avg_v20 = sum(sl[j]["v"] for j in range(k - 20, k)) / 20.0
+            rvol_20d = sl[k]["v"] / max(1.0, avg_v20)
+
+            bare = sym.replace(".NS", "").replace(".BO", "")
             cands.append({
                 "ticker": sym,
+                "symbol": bare,
                 "sector": r["sec"],
-                "close": c_now,
-                "sma50": sma50,
-                "sma200": sma200,
+                "instrument_key": "",
+                "as_of_date": r["d"],
+                "close": round(c_now, 2),
+                "sma50": round(sma50, 2),
+                "sma200": round(sma200, 2),
                 "sma_alignment_ok": bool(c_now > sma50 and sma50 > sma200),
-                "mom_12_1_pct": mom_12_1,
-                "mom_6_1_pct": mom_6_1,
-                "mom_6m_raw_pct": mom_6m_raw,
-                "sharpe_12_1": sharpe_12_1,
-                "near_52w_ratio": c_now / max(1e-6, hi252),
-                "pullback_20d_pct": -ret_20d,
-                "overnight_vs_intraday_20d_pct": (on_sum - id_sum) * 100.0,
-                "fip_smoothness_60d": fip60,
-                "up_down_vol_20d": math.log((up_t + 1e7) / (dn_t + 1e7)),
-                "low_amihud_20d": -(sum(am_terms) / len(am_terms)) if am_terms else 0.0,
-                "vol60_ann_pct": vol60,
+                "mom_12_1_pct": round(mom_12_1, 3),
+                "mom_6_1_pct": round(mom_6_1, 3),
+                "mom_6m_raw_pct": round(mom_6m_raw, 3),
+                "sharpe_12_1": round(sharpe_12_1, 3),
+                "near_52w_ratio": round(c_now / max(1e-6, hi252), 4),
+                "pullback_20d_pct": round(-ret_20d, 3),
+                "ret_1d_pct": round(ret_1d, 3),
+                "rvol_20d": round(rvol_20d, 2),
+                "rsi": round(rsi14, 1),
+                "adx": round(adx14, 1),
+                "atr_pct": round(atr_pct14, 2),
+                "overnight_vs_intraday_20d_pct": round((on_sum - id_sum) * 100.0, 3),
+                "fip_smoothness_60d": round(fip60, 4),
+                "up_down_vol_20d": round(math.log((up_t + 1e7) / (dn_t + 1e7)), 4),
+                "low_amihud_20d": round(-(sum(am_terms) / len(am_terms)) if am_terms else 0.0, 4),
+                "vol60_ann_pct": round(vol60, 2),
+                "median_turn_60d_cr": round(turns_60[30] / 1e7, 2),
             })
 
         sec_moms: Dict[str, List[float]] = defaultdict(list)
@@ -287,109 +354,154 @@ def _simulate_book1_window(
             sec_moms[c["sector"]].append(c["mom_6m_raw_pct"])
         sec_avg = {s: (sum(vs) / len(vs) if len(vs) >= 2 else 0.0) for s, vs in sec_moms.items()}
         for c in cands:
-            c["sector_resid_mom_6m_pct"] = c["mom_6m_raw_pct"] - sec_avg.get(c["sector"], 0.0)
+            c["sector_resid_mom_6m_pct"] = round(c["mom_6m_raw_pct"] - sec_avg.get(c["sector"], 0.0), 3)
 
-        # Score candidates
-        if mode == "PUBLISHED_12_1_MOM":
-            sh_s = sorted(c["sharpe_12_1"] for c in cands)
-            n_c = max(1, len(sh_s))
-            for c in cands:
-                c["rank_score"] = sum(1 for v in sh_s if v <= c["sharpe_12_1"]) / n_c
-        else:
-            forecaster.score_book1_snapshot({"candidates": cands}, artifact=qlib_artifact)
-            for c in cands:
-                c["rank_score"] = c.get("qlib_pct_rank", 0.50)
-
-        rank_by_sym = {c["ticker"]: c["rank_score"] for c in cands}
-
-        # Macro shield evaluation
         mkt_now = midx_by_di[di]
         w_m = [midx_by_di[j] for j in range(max(0, di - 49), di + 1)]
         mkt_sma50 = sum(w_m) / len(w_m)
         breadth_50 = (sum(b50) / len(b50)) if b50 else 0.50
-        if mode == "PUBLISHED_12_1_MOM":
-            target_slots = 8
-        elif mkt_now < mkt_sma50 and breadth_50 < 0.25:
-            target_slots = 0
+        if mkt_now < mkt_sma50 and breadth_50 < 0.25:
+            regime, target_slots = "BEAR_CASH_SHIELD", 0
         elif mkt_now < mkt_sma50 and breadth_50 < 0.40:
-            target_slots = 4
+            regime, target_slots = "CAUTIOUS_HALF_SHIELD", 4
         else:
-            target_slots = 8
+            regime, target_slots = "BULL_FULL_DEPLOYMENT", 8
 
-        is_reb_due = (last_reb_di is None) or ((di - last_reb_di) >= 20)
-        needs_stepdown = len(positions) > target_slots
+        snap_by_di[di] = {
+            "as_of_date": vdays[di],
+            "universe_count": len(cands),
+            "macro_shield": {
+                "regime": regime,
+                "target_slots": target_slots,
+                "mkt_above_sma50": mkt_now >= mkt_sma50,
+                "breadth_above_sma50_pct": round(breadth_50 * 100.0, 1),
+            },
+            "candidates": cands,
+        }
+    return snap_by_di, ew_rets_by_di
 
-        if is_reb_due or needs_stepdown:
-            if is_reb_due:
-                last_reb_di = di
-            # Exit losers / dropped ranks / excess slots at next_di open
-            cand_map = {c["ticker"]: c for c in cands}
-            to_close = []
-            for sym, pos in sorted(positions.items(), key=lambda kv: rank_by_sym.get(kv[0], 0.0)):
-                r_sc = rank_by_sym.get(sym, 0.0)
-                c_obj = cand_map.get(sym)
-                if target_slots == 0 or (is_reb_due and (r_sc < 0.78 or not (c_obj and c_obj["sma_alignment_ok"]))) or (len(positions) - len(to_close) > target_slots):
-                    to_close.append(sym)
-            for sym in to_close:
-                nxt = sym_by_di.get(sym, {}).get(next_di)
-                xpx = round_nse_eq_tick(nxt["o"]) if nxt else round_nse_eq_tick(positions[sym]["last_c"])
-                pos = positions.pop(sym)
-                sh = pos["shares"]
-                epx = pos["entry_px"]
-                fees = compute_nse_cnc_charges(epx, xpx, sh, True, 1.0)["total_cost_inr"]
-                gross = (xpx - epx) * sh
-                net_pnl = gross - fees
-                cash += xpx * sh - fees
-                trade_pnls.append(net_pnl)
 
-            # Open new slots at next_di open (only up to target_slots, max 2/sector)
-            if is_reb_due and target_slots > 0 and len(positions) < target_slots:
-                sec_cnt: Dict[str, int] = defaultdict(int)
-                for p in positions.values():
-                    sec_cnt[p["sector"]] += 1
-                total_eq_est = cash + sum(
-                    (sym_by_di.get(s, {}).get(di, {}).get("c", p["last_c"])) * p["shares"]
-                    for s, p in positions.items()
-                )
-                slot_cap = total_eq_est / 8.0
-                elig = [
-                    c for c in cands
-                    if c["sma_alignment_ok"] and c["rank_score"] >= 0.85 and c["ticker"] not in positions
-                ]
-                elig.sort(key=lambda c: c["rank_score"], reverse=True)
-                for c in elig:
-                    if len(positions) >= target_slots:
-                        break
-                    if sec_cnt[c["sector"]] >= 2:
-                        continue
-                    nxt = sym_by_di.get(c["ticker"], {}).get(next_di)
-                    if not nxt or nxt["o"] <= 0 or nxt["sp"]:
-                        continue
-                    epx = round_nse_eq_tick(nxt["o"])
-                    sh = int(min(cash, slot_cap) // epx)
-                    if sh < 1:
-                        continue
-                    cash -= epx * sh
-                    positions[c["ticker"]] = {"shares": sh, "entry_px": epx, "sector": c["sector"], "last_c": nxt["c"]}
-                    sec_cnt[c["sector"]] += 1
+def _simulate_book1_window(
+    conn: sqlite3.Connection,
+    vdays: List[str],
+    raw_1d: Dict[str, Dict[str, Tuple[float, float, float, float, float]]],
+    start_date: str,
+    end_date: str,
+    mode: str,
+    qlib_artifact: Optional[Dict[str, Any]] = None,
+    capital_inr: float = 400000.0,
+    execution_mode: str = MODE_DUAL_FUNDED_ARENA,
+    precomputed_snaps: Optional[Tuple[Dict[int, Dict[str, Any]], Dict[int, List[float]]]] = None,
+) -> Dict[str, Any]:
+    """
+    Simulates Book 1 Cash CNC (1.0x) on `vdays in [start_date, end_date]` strictly point-in-time
+    using the EXACT production `ConsensusArenaExecutionBridge` execution engine (`0x` leverage,
+    bounded inverse-vol sizing, sector caps, SEBI `80%` T+0 haircut, `-14%` disaster stop, and
+    intra-cycle `SMA50/SMA200` breakdown sentinels).
+    """
+    if precomputed_snaps is not None:
+        snap_by_di, ew_rets_by_di = precomputed_snaps
+    else:
+        snap_by_di, ew_rets_by_di = _precompute_book1_daily_snapshots(vdays, raw_1d)
 
-        # End-of-day mark-to-market at close[next_di]
-        eq_today = cash
-        for sym, pos in positions.items():
-            nxt = sym_by_di.get(sym, {}).get(next_di)
-            if nxt:
-                pos["last_c"] = nxt["c"]
-            eq_today += pos["shares"] * pos["last_c"]
-        curve.append(eq_today)
+    eval_indices = [i for i, d in enumerate(vdays) if start_date <= d <= end_date and i >= 260 and i + 1 < len(vdays)]
+    if not eval_indices:
+        return {"ret_pct": 0.0, "net_pnl_inr": 0.0, "max_dd_pct": 0.0, "pf": 0.0, "closed_trades": 0, "days": 0}
 
-    # Mark remaining open equity net of exit CNC fee
-    mtm_net = cash
-    for sym, pos in positions.items():
-        xpx = pos["last_c"]
-        fees = compute_nse_cnc_charges(pos["entry_px"], xpx, pos["shares"], True, 1.0)["total_cost_inr"]
-        mtm_net += xpx * pos["shares"] - fees
+    if mode == "EW_BENCHMARK":
+        eq = capital_inr
+        curve = [eq]
+        for di in eval_indices:
+            rs = ew_rets_by_di.get(di + 1, [])
+            r = (sum(rs) / len(rs)) if rs else 0.0
+            eq *= (1.0 + r / 100.0)
+            curve.append(eq)
+        return {
+            "mode": mode,
+            "execution_engine": "EW_INDEX_BENCHMARK",
+            "ret_pct": round((eq - capital_inr) / capital_inr * 100.0, 2),
+            "net_pnl_inr": round(eq - capital_inr, 2),
+            "max_dd_pct": _max_dd_pct(curve),
+            "pf": 0.0,
+            "closed_trades": 0,
+            "days": len(eval_indices),
+        }
 
-    net_pnl = mtm_net - capital_inr
+    sid = f"audit_b1_{mode}_{start_date.replace('-', '')}_{execution_mode}"
+    bridge = ConsensusArenaExecutionBridge(session_id=sid, persistent_conn=conn, isolate_risk_ledger=True)
+    bridge.configure_arena_capital(capital_inr, execution_mode, reset_ledger=True)
+    acct0 = bridge.get_arena_accounting()
+    b1_slot_cap = float(acct0["book1_slots"]["slot_cap_inr"])
+    forecaster = QlibHorizonForecaster(model_dir=tempfile.gettempdir())
+    curve: List[float] = [capital_inr]
+
+    for di in eval_indices:
+        next_d = vdays[di + 1]
+        base_snap = snap_by_di.get(di)
+        if not base_snap:
+            continue
+        snap = {
+            "as_of_date": base_snap["as_of_date"],
+            "universe_count": base_snap["universe_count"],
+            "macro_shield": dict(base_snap["macro_shield"]),
+            "candidates": [dict(c) for c in base_snap["candidates"]],
+        }
+
+        if mode == "PUBLISHED_12_1_MOM":
+            cands = snap["candidates"]
+            sh_s = sorted(c["sharpe_12_1"] for c in cands)
+            n_c = max(1, len(sh_s))
+            for c in cands:
+                c["qlib_pct_rank"] = round(sum(1 for v in sh_s if v <= c["sharpe_12_1"]) / n_c, 4)
+            snap["macro_shield"] = {"regime": "BENCHMARK_UNSHIELDED", "target_slots": 8}
+            top_cands = sorted(
+                [c for c in cands if c["sma_alignment_ok"] and c["qlib_pct_rank"] >= 0.85],
+                key=lambda x: x["qlib_pct_rank"],
+                reverse=True,
+            )[:24]
+            arb_b1 = {
+                "as_of_date": snap["as_of_date"],
+                "macro_shield": {"regime": "BENCHMARK_UNSHIELDED", "target_slots": 8},
+                "approved_rebalance_leaders": [
+                    {
+                        "ticker": c["ticker"],
+                        "symbol": c["symbol"],
+                        "sector": c["sector"],
+                        "instrument_key": c.get("instrument_key", ""),
+                        "close_px": c["close"],
+                        "vol60_ann_pct": c.get("vol60_ann_pct", 30.0),
+                        "qlib_pct_rank": c["qlib_pct_rank"],
+                    }
+                    for c in top_cands
+                ],
+            }
+        else:
+            forecaster.score_book1_snapshot(snap, artifact=qlib_artifact)
+            arb_b1 = ConsensusArbiter.arbitrate_book1_20d_rebalance(
+                snap,
+                slot_cap_inr=b1_slot_cap,
+                check_live_finbert=False,
+            )
+
+        dt_open = datetime.strptime(f"{next_d} 09:20:00", "%Y-%m-%d %H:%M:%S")
+        dt_eod = datetime.strptime(f"{next_d} 15:35:00", "%Y-%m-%d %H:%M:%S")
+        bridge.execute_book1_scheduled_rebalance(snap, arb_b1, force=False, now_dt=dt_open, live_quotes={})
+        bridge.reconcile_orders_and_positions(live_quotes={}, now_dt=dt_eod)
+        acct_eod = bridge.get_arena_accounting(now_dt=dt_eod)
+        curve.append(float(acct_eod["current_equity_inr"]))
+
+    final_d = vdays[eval_indices[-1] + 1]
+    acct_fin = bridge.get_arena_accounting(now_dt=datetime.strptime(f"{final_d} 15:35:00", "%Y-%m-%d %H:%M:%S"))
+    pos_bundle = bridge.get_positions_and_reservations(limit=None)
+    trade_pnls = [float(p["net_pnl_inr"]) for p in pos_bundle["closed_positions"]]
+
+    # Deduct round-trip exit fee drag on surviving EOD open holdings for honest terminal net MTM
+    exit_fee_drag = 0.0
+    for op in pos_bundle["open_positions"]:
+        cpx = float(op["current_price"] or op["entry_price"])
+        exit_fee_drag += compute_nse_cnc_charges(float(op["entry_price"]), cpx, int(op["shares"]), True, 1.0)["total_cost_inr"]
+
+    net_pnl = float(acct_fin["current_equity_inr"]) - capital_inr - exit_fee_drag
     daily_rets = [(curve[i] / curve[i - 1] - 1.0) for i in range(1, len(curve)) if curve[i - 1] > 0]
     sharpe = 0.0
     if len(daily_rets) >= 20 and statistics.stdev(daily_rets) > 1e-9:
@@ -397,14 +509,89 @@ def _simulate_book1_window(
 
     return {
         "mode": mode,
+        "execution_engine": "ConsensusArenaExecutionBridge_EXACT",
+        "execution_mode": execution_mode,
         "ret_pct": round(net_pnl / capital_inr * 100.0, 2),
         "net_pnl_inr": round(net_pnl, 2),
         "max_dd_pct": _max_dd_pct(curve),
         "sharpe": sharpe,
         "pf": _pf_from_pnls(trade_pnls),
         "closed_trades": len(trade_pnls),
+        "open_positions_eod": len(pos_bundle["open_positions"]),
         "days": len(eval_indices),
     }
+
+
+def _evaluate_uncensored_sniffer_opportunity(
+    sig: Dict[str, Any],
+    day_bars: List[Tuple[str, float, float, float, float, float]],
+    decision_hm: str,
+    slot_cap_inr: float,
+    capital_inr: float,
+    margin_per_sh: float,
+    rem_equity_budget: float,
+) -> Dict[str, Any]:
+    """
+    Evaluates ONE standalone Book-2 `15m` candidate on `Ω_qlib` with ZERO slot or daily-fill censoring,
+    matching production `ConsensusArenaExecutionBridge` post-only limit (`3 bps` trade-through),
+    risk-capped whole-share sizing (`DAILY_LOSS_HALT_FRACTION` budget), stop-first intrabar ordering,
+    `15:10` MIS square-off, and exact `compute_nse_mis_charges(..., passive_entry=True)`.
+    """
+    lim_px = round_nse_eq_tick(float(sig["limit_entry_px"]))
+    sl_px = float(sig["stop_loss_px"])
+    sdir = str(sig["direction"])
+    is_buy = sdir == "BUY"
+    liq_cap = float(sig.get("liq_1pct_bar_inr", slot_cap_inr))
+
+    # Production `CASH_1X` Book-2 share formula
+    max_by_cash = int(rem_equity_budget // max(0.05, margin_per_sh))
+    max_by_slot = compute_whole_shares(slot_cap_inr, lim_px, slot_cap_inr, liq_cap)
+    stop_dist = max(lim_px * 0.0035, abs(sl_px - lim_px))
+    daily_halt_budget = capital_inr * DAILY_LOSS_HALT_FRACTION
+    sh = min(max_by_cash, max_by_slot, int(daily_halt_budget // stop_dist))
+
+    sig_bar_hm = str(sig.get("bar_dt") or "")[11:16] or (
+        (datetime.strptime(decision_hm, "%H:%M") - timedelta(minutes=15)).strftime("%H:%M")
+    )
+    future_bars = [b for b in day_bars if b[0] > sig_bar_hm and b[0] <= "15:15"]
+    if sh < 1 or not future_bars:
+        return {"filled": False, "net_pnl_inr": 0.0, "shares": 0}
+
+    # First post-signal bar `b0` corresponds to the 15m TIF window starting at `decision_hm`
+    b0_hm, b0_o, b0_h, b0_l, b0_c, _ = future_bars[0]
+    if b0_hm >= "15:00":
+        return {"filled": False, "net_pnl_inr": 0.0, "shares": 0}
+
+    if (is_buy and b0_o <= lim_px) or ((not is_buy) and b0_o >= lim_px):
+        return {"filled": False, "net_pnl_inr": 0.0, "shares": 0}
+
+    touched = (is_buy and b0_l <= lim_px * 0.9997) or ((not is_buy) and b0_h >= lim_px * 1.0003)
+    if not touched:
+        return {"filled": False, "net_pnl_inr": 0.0, "shares": 0}
+
+    # Same-bar SL check mirrors `arena_execution_bridge.py` (`Bug 5` lines 3229-3245)
+    same_bar_sl = (is_buy and b0_l <= sl_px) or ((not is_buy) and b0_h >= sl_px)
+    if same_bar_sl:
+        xpx = round_nse_eq_tick(sl_px)
+    else:
+        xpx = round_nse_eq_tick(b0_c)
+        for k in range(1, len(future_bars)):
+            hm_k, bo_k, bh_k, bl_k, bc_k, _ = future_bars[k]
+            if hm_k >= "15:00":
+                # Mandatory `15:10` MIS square-off uses completed `14:45` bar close (last completed <= `15:10 - 15m`)
+                xpx = round_nse_eq_tick(future_bars[k - 1][4])
+                break
+            if is_buy and bl_k <= sl_px:
+                xpx = round_nse_eq_tick(sl_px)
+                break
+            if (not is_buy) and bh_k >= sl_px:
+                xpx = round_nse_eq_tick(sl_px)
+                break
+            xpx = round_nse_eq_tick(bc_k)
+
+    gross = ((xpx - lim_px) if is_buy else (lim_px - xpx)) * sh
+    fees = compute_nse_mis_charges(lim_px, xpx, sh, sdir, True, True, 1.0)["total_cost_inr"]
+    return {"filled": True, "net_pnl_inr": round(gross - fees, 2), "shares": sh}
 
 
 def _simulate_book2_walkforward(
@@ -418,13 +605,16 @@ def _simulate_book2_walkforward(
     """
     Expanding chronological walk-forward across all completed F&O 15m sessions:
       - Re-fits Qlib + Legacy models strictly <= session[di - 2] (1 full session embargo + 1 OOS).
-      - Uses exact production `BaselineEngine`, `ConsensusArbiter`, `ExitController`, and post-only/SL/15:10 rules.
-      - Evaluates multiple Book 2 playbooks fairly on IDENTICAL OOS sessions and logs N_trials.
+      - Steps `BaselineEngine`, `ConsensusArbiter`, and the EXACT production
+        `ConsensusArenaExecutionBridge` across every decision and reconciliation tick (`₹0.00` drift parity).
+      - Computes uncensored 1-for-1 matched-opportunity cohort decomposition on `Ω_qlib` with permutation `p`-value.
     """
     fno_set = load_fno_eligible_set(conn)
     raw_by_t: Dict[str, List[Tuple[str, str, float, float, float, float, float]]] = defaultdict(list)
     for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(
-        "SELECT ticker, date, open, high, low, close, volume FROM ohlcv WHERE timeframe='15m' ORDER BY ticker, date ASC"
+        "SELECT ticker, date, open, high, low, close, volume FROM ohlcv "
+        "WHERE timeframe='15m' AND substr(date,12,5) >= '09:15' AND substr(date,12,5) <= '15:15' "
+        "ORDER BY ticker, date ASC"
     ):
         if sym not in fno_set:
             continue
@@ -438,24 +628,24 @@ def _simulate_book2_walkforward(
     day_tc: Dict[str, int] = defaultdict(int)
     for sym, rows in raw_by_t.items():
         prev_c = None
-        by_d: Dict[str, List[Tuple[str, float, float, float, float, float]]] = defaultdict(list)
+        by_d: Dict[str, Dict[str, Tuple[str, float, float, float, float, float]]] = defaultdict(dict)
         for d_s, hm, bo, bh, bl, bc, bv in rows:
             if prev_c is not None:
                 lim = 0.25 if not by_d[d_s] else 0.18
                 if not ((1.0 - lim) * prev_c <= bo <= (1.0 + lim) * prev_c and (1.0 - lim) * prev_c <= bc <= (1.0 + lim) * prev_c):
                     continue
             prev_c = bc
-            by_d[d_s].append((hm, bo, bh, bl, bc, bv))
-        for d_s, bls in by_d.items():
-            if len(bls) >= 15:
-                bars_td[(sym, d_s)] = bls
+            by_d[d_s][hm] = (hm, bo, bh, bl, bc, bv)
+        for d_s, slot_map in by_d.items():
+            hms_sorted = sorted(slot_map.keys())
+            if is_complete_nse_15m_session(hms_sorted):
+                bars_td[(sym, d_s)] = [slot_map[hm] for hm in hms_sorted]
                 day_tc[d_s] += 1
 
-    vdays = sorted(d for d, c in day_tc.items() if c >= 80)
+    vdays = sorted(d for d, c in day_tc.items() if c >= 60)
     if len(vdays) < 25:
-        return {"error": f"Insufficient valid 15m sessions ({len(vdays)})"}
+        return {"error": f"Insufficient valid complete 15m sessions ({len(vdays)})"}
 
-    # Start OOS evaluation at day 22 (giving >= 20 prior days for initial causal training + 1d embargo)
     oos_start_idx = 22
     strategies = [
         "0ML_PDH_SWEEP_SHORT",
@@ -465,31 +655,44 @@ def _simulate_book2_walkforward(
         "V3_1_PLAYBOOK_2A_ORB_RS",
         "V3_1_COMBINED_2A_2B_SHORT",
     ]
-    strat_pnls: Dict[str, List[float]] = {s: [] for s in strategies}
-    strat_day_pnls: Dict[str, List[float]] = {s: [] for s in strategies}
-    strat_trades: Dict[str, int] = {s: 0 for s in strategies}
-    strat_wins: Dict[str, int] = {s: 0 for s in strategies}
-    playbook_breakdown: Dict[str, List[float]] = defaultdict(list)
-    matched_0ml_tags: List[Dict[str, Any]] = []
+    bridges: Dict[str, ConsensusArenaExecutionBridge] = {}
+    day_curves: Dict[str, List[float]] = {s: [capital_inr] for s in strategies}
+    for sname in strategies:
+        b = ConsensusArenaExecutionBridge(
+            session_id=f"audit_b2_{sname}",
+            persistent_conn=conn,
+            isolate_risk_ledger=True,
+        )
+        b.configure_arena_capital(capital_inr, MODE_DUAL_FUNDED_ARENA, reset_ledger=True)
+        bridges[sname] = b
+
+    # Decision timestamps `hm` evaluate completed `bar_hm = hm - 15m` in `09:30..12:30`
+    decision_hms = [
+        "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15",
+        "11:30", "11:45", "12:00", "12:15", "12:30", "12:45",
+    ]
+    reconcile_ticks = [
+        "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15",
+        "11:30", "11:45", "12:00", "12:15", "12:30", "12:45",
+        "13:00", "13:15", "13:30", "13:45", "14:00", "14:15", "14:30", "14:45", "15:00", "15:10",
+    ]
 
     qf = QlibHorizonForecaster(model_dir=tempfile.gettempdir())
     lf = LegacyPayoffEstimator(model_dir=tempfile.gettempdir())
     q_art = None
     l_art = None
     last_fit_idx = -999
-
-    eval_hms = ["09:30", "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15", "11:30", "11:45", "12:00", "12:15", "12:30"]
+    uncensored_qlib_records: List[Dict[str, Any]] = []
+    same_bar_reuses_detected = 0
 
     for di in range(oos_start_idx, len(vdays)):
         d_s = vdays[di]
-        # Refit every 15 sessions strictly <= vdays[di - 2] (1 full session embargo!)
         if q_art is None or (di - last_fit_idx) >= 15:
             cutoff_d = vdays[di - 2]
             q_art = qf.fit_book2_15m_causal(conn, max_train_date=cutoff_d)
             l_art = lf.fit_book2_independent_causal(conn, max_train_date=cutoff_d)
             last_fit_idx = di
 
-        # Pre-compute snapshots for active hms on OOS day `d_s` once (shared across all strategies!)
         snaps_by_hm: Dict[str, Dict[str, Any]] = {}
         arbs_2b: Dict[str, Dict[str, Any]] = {}
         arbs_qsolo: Dict[str, List[Dict[str, Any]]] = {}
@@ -497,10 +700,11 @@ def _simulate_book2_walkforward(
         arbs_comb: Dict[str, Dict[str, Any]] = {}
         v3_2b_approved_keys: set = set()
 
-        for hm in eval_hms:
+        day_snap_cache: Dict[str, Any] = {}
+        for hm in decision_hms:
             as_of_ts = f"{d_s} {hm}:00"
-            snap = BaselineEngine.build_book2_15m_snapshot(conn, as_of_ts=as_of_ts)
-            if not snap.get("items"):
+            snap = BaselineEngine.build_book2_15m_snapshot(conn, as_of_ts=as_of_ts, _session_cache=day_snap_cache)
+            if not snap.get("items") or not snap.get("is_sniffer_window"):
                 continue
             qf.score_book2_snapshot(snap, artifact=q_art)
             snaps_by_hm[hm] = snap
@@ -524,204 +728,152 @@ def _simulate_book2_walkforward(
                 snap, lf, l_art, slot_cap_inr=slot_cap_inr, enable_orb30_rs=True, enable_pdl_long=False
             )
 
-        def _run_day_sim(strat_name: str) -> float:
-            pending: List[Dict[str, Any]] = []
-            open_pos: List[Dict[str, Any]] = []
-            fills_today = 0
-            day_net = 0.0
+        # Uncensored 1-for-1 evaluation of EVERY candidate in `Ω_qlib` (zero slot/fill censoring)
+        ref_bridge = bridges["V3_1_PLAYBOOK_2B_SHORT"]
+        for hm, q_cands in arbs_qsolo.items():
+            for sig in q_cands:
+                adr_pct = float((sig.get("telemetry") or {}).get("atr_pct") or 2.0)
+                m_per_sh, _, _ = ref_bridge.estimate_mis_margin_per_share(
+                    instrument_key=sig.get("instrument_key", ""),
+                    limit_px=float(sig["limit_entry_px"]),
+                    direction=sig["direction"],
+                    adr_pct=adr_pct,
+                    margin_mode="CASH_1X",
+                    mis_leverage_cap=1.0,
+                    allow_broker_probe=False,
+                )
+                ev = _evaluate_uncensored_sniffer_opportunity(
+                    sig=sig,
+                    day_bars=bars_td.get((sig["ticker"], d_s), []),
+                    decision_hm=hm,
+                    slot_cap_inr=slot_cap_inr,
+                    capital_inr=capital_inr,
+                    margin_per_sh=m_per_sh,
+                    rem_equity_budget=capital_inr,
+                )
+                uncensored_qlib_records.append({
+                    "date": d_s,
+                    "hm": hm,
+                    "ticker": sig["ticker"],
+                    "v3_1_approved": (hm, sig["ticker"]) in v3_2b_approved_keys,
+                    "filled": ev["filled"],
+                    "net_pnl_inr": ev["net_pnl_inr"],
+                })
 
-            def _record_close(pos_obj: Dict[str, Any], net_val: float) -> None:
-                strat_pnls[strat_name].append(net_val)
-                if net_val > 0:
-                    strat_wins[strat_name] += 1
-                if strat_name == "V3_1_COMBINED_2A_2B_SHORT":
-                    playbook_breakdown[pos_obj["playbook"]].append(net_val)
-                elif strat_name == "0ML_PDH_SWEEP_SHORT":
-                    matched_0ml_tags.append({
-                        "date": d_s,
-                        "hm": pos_obj["signal_hm"],
-                        "ticker": pos_obj["ticker"],
-                        "net": net_val,
-                        "v3_1_approved": (pos_obj["signal_hm"], pos_obj["ticker"]) in v3_2b_approved_keys,
-                    })
-
-            # Walk chronologically over actual 15m slots 09:30..15:15
-            all_hms_day = sorted({b[0] for sym in fno_set for b in bars_td.get((sym, d_s), []) if "09:30" <= b[0] <= "15:15"})
-            for hm in all_hms_day:
-                # 1. At 15:10+, mandatory MIS squareoff at 15:10 / 15:15 open
-                if hm >= "15:15":
-                    for pos in list(open_pos):
-                        bls = bars_td.get((pos["ticker"], d_s), [])
-                        b_cur = next((b for b in bls if b[0] == hm), None)
-                        xpx = round_nse_eq_tick(b_cur[1] if b_cur else pos["last_c"])
-                        sh = pos["shares"]
-                        is_b = pos["direction"] == "BUY"
-                        gross = ((xpx - pos["epx"]) if is_b else (pos["epx"] - xpx)) * sh
-                        fees = compute_nse_mis_charges(pos["epx"], xpx, sh, pos["direction"], True, True, 1.0)["total_cost_inr"]
-                        net = gross - fees
-                        day_net += net
-                        _record_close(pos, net)
-                        open_pos.remove(pos)
-                    pending.clear()
-                    continue
-
-                # 2. Check pending post-only limit fills + same-bar SL
-                for ord_r in list(pending):
-                    if ord_r["expires_hm"] < hm:
-                        pending.remove(ord_r)
-                        continue
-                    bls = bars_td.get((ord_r["ticker"], d_s), [])
-                    b_cur = next((b for b in bls if b[0] == hm), None)
-                    if not b_cur:
-                        continue
-                    _, bo, bh, bl, bc, _ = b_cur
-                    lim = ord_r["limit_px"]
-                    is_b = ord_r["direction"] == "BUY"
-                    if (is_b and bo <= lim) or ((not is_b) and bo >= lim):
-                        pending.remove(ord_r)
-                        continue
-                    touched = (is_b and bl <= lim * 0.9997) or ((not is_b) and bh >= lim * 1.0003)
-                    if touched:
-                        if fills_today >= max_fills_day or len(open_pos) >= max_slots:
-                            pending.remove(ord_r)
-                            continue
-                        sh = int(min(slot_cap_inr, ord_r["liq_1pct_bar_inr"]) // max(0.05, lim))
-                        if sh < 1:
-                            pending.remove(ord_r)
-                            continue
-                        fills_today += 1
-                        strat_trades[strat_name] += 1
-                        sl_px = ord_r["stop_px"]
-                        pending.remove(ord_r)
-                        if (is_b and bl <= sl_px) or ((not is_b) and bh >= sl_px):
-                            fees = compute_nse_mis_charges(lim, sl_px, sh, ord_r["direction"], True, True, 1.0)["total_cost_inr"]
-                            gross = ((sl_px - lim) if is_b else (lim - sl_px)) * sh
-                            net = gross - fees
-                            day_net += net
-                            _record_close(ord_r, net)
-                        else:
-                            open_pos.append({
-                                "ticker": ord_r["ticker"],
-                                "direction": ord_r["direction"],
-                                "epx": lim,
-                                "stop_px": sl_px,
-                                "shares": sh,
-                                "last_c": bc,
-                                "playbook": ord_r["playbook"],
-                                "signal_hm": ord_r["signal_hm"],
-                            })
-
-                # 3. Check existing open positions against bar `hm` for stop hit
-                for pos in list(open_pos):
-                    bls = bars_td.get((pos["ticker"], d_s), [])
-                    b_cur = next((b for b in bls if b[0] == hm), None)
-                    if not b_cur:
-                        continue
-                    _, bo, bh, bl, bc, _ = b_cur
-                    pos["last_c"] = bc
-                    is_b = pos["direction"] == "BUY"
-                    sl_px = pos["stop_px"]
-                    hit_px = None
-                    if is_b and bo <= sl_px:
-                        hit_px = bo
-                    elif (not is_b) and bo >= sl_px:
-                        hit_px = bo
-                    elif is_b and bl <= sl_px:
-                        hit_px = sl_px
-                    elif (not is_b) and bh >= sl_px:
-                        hit_px = sl_px
-                    if hit_px is not None:
-                        sh = pos["shares"]
-                        fees = compute_nse_mis_charges(pos["epx"], hit_px, sh, pos["direction"], True, True, 1.0)["total_cost_inr"]
-                        gross = ((hit_px - pos["epx"]) if is_b else (pos["epx"] - hit_px)) * sh
-                        net = gross - fees
-                        day_net += net
-                        _record_close(pos, net)
-                        open_pos.remove(pos)
-
-                # 4. Reserve new pending signals triggered on completed bar `hm`
-                snap = snaps_by_hm.get(hm)
-                if not snap or hm >= "14:55":
-                    continue
-                if strat_name == "0ML_PDH_SWEEP_SHORT":
-                    cands = [
-                        {
-                            "ticker": it["ticker"],
-                            "direction": "SELL",
-                            "limit_entry_px": round_nse_eq_tick(float(it["close"]) + 0.10 * float(it["atr_px"])),
-                            "stop_loss_px": ExitController.build_book2_sniffer_exit_plan(
-                                it, "SELL", round_nse_eq_tick(float(it["close"]) + 0.10 * float(it["atr_px"]))
-                            )["stop_loss_px"],
-                            "liq_1pct_bar_inr": it["liq_1pct_bar_inr"],
-                            "playbook": "0ML_PDH",
-                        }
-                        for it in snap["items"]
-                        if it.get("sniffer_trigger") == "PDH_FAILED_SWEEP_SELL"
-                    ]
-                elif strat_name == "QLIB_SOLO_2B_SHORT":
-                    cands = arbs_qsolo[hm]
-                elif strat_name == "V3_1_PLAYBOOK_2B_SHORT":
-                    cands = arbs_2b[hm]["approved_signals"]
-                elif strat_name == "V3_1_PLAYBOOK_2B_SYM":
-                    cands = arbs_2b_sym[hm]["approved_signals"]
-                elif strat_name == "V3_1_PLAYBOOK_2A_ORB_RS":
-                    cands = [s for s in arbs_comb[hm]["approved_signals"] if s.get("playbook") == "ORB30_RS_CONTINUATION"]
-                else:
-                    cands = arbs_comb[hm]["approved_signals"]
-
-                busy_syms = {p["ticker"] for p in open_pos} | {o["ticker"] for o in pending}
-                avail_slots = max(0, max_slots - len(open_pos) - len(pending))
-                if avail_slots <= 0 or fills_today >= max_fills_day:
-                    continue
-                idx_hm = all_hms_day.index(hm)
-                next_hm = all_hms_day[idx_hm + 1] if idx_hm + 1 < len(all_hms_day) else "15:10"
-                for c in cands:
-                    if avail_slots <= 0:
-                        break
-                    if c["ticker"] in busy_syms:
-                        continue
-                    pending.append({
-                        "ticker": c["ticker"],
-                        "direction": c["direction"],
-                        "limit_px": c["limit_entry_px"],
-                        "stop_px": c["stop_loss_px"],
-                        "liq_1pct_bar_inr": c["liq_1pct_bar_inr"],
-                        "expires_hm": next_hm,
-                        "playbook": c.get("playbook", "SWEEP_REVERSAL"),
-                        "signal_hm": hm,
-                    })
-                    busy_syms.add(c["ticker"])
-                    avail_slots -= 1
-
-            return day_net
-
+        # Step every strategy sequentially through the EXACT production `ConsensusArenaExecutionBridge`
         for sname in strategies:
-            strat_day_pnls[sname].append(_run_day_sim(sname))
+            bridge = bridges[sname]
+            for tick_hm in reconcile_ticks:
+                dt_tick = datetime.strptime(f"{d_s} {tick_hm}:00", "%Y-%m-%d %H:%M:%S")
+                bridge.reconcile_orders_and_positions(live_quotes={}, now_dt=dt_tick)
+                snap = snaps_by_hm.get(tick_hm)
+                if not snap or tick_hm >= "14:55":
+                    continue
+                if sname == "0ML_PDH_SWEEP_SHORT":
+                    cands = []
+                    for it in snap["items"]:
+                        if it.get("sniffer_trigger") == "PDH_FAILED_SWEEP_SELL":
+                            lim_px = round_nse_eq_tick(float(it["close"]) + 0.10 * float(it["atr_px"]))
+                            ex_plan = ExitController.build_book2_sniffer_exit_plan(it, "SELL", lim_px)
+                            cands.append({
+                                "book": "BOOK2_INTRADAY_MIS_SNIFFER",
+                                "ticker": it["ticker"],
+                                "symbol": it["symbol"],
+                                "instrument_key": it.get("instrument_key", ""),
+                                "bar_dt": it["bar_dt"],
+                                "direction": "SELL",
+                                "signal_close_px": float(it["close"]),
+                                "limit_entry_px": lim_px,
+                                "stop_loss_px": ex_plan["stop_loss_px"],
+                                "scheduled_exit_hm": "15:10",
+                                "liq_1pct_bar_inr": float(it["liq_1pct_bar_inr"]),
+                                "playbook": "0ML_PDH",
+                                "telemetry": {"atr_pct": float(it.get("adr_pct") or 2.0)},
+                            })
+                elif sname == "QLIB_SOLO_2B_SHORT":
+                    cands = arbs_qsolo.get(tick_hm, [])
+                elif sname == "V3_1_PLAYBOOK_2B_SHORT":
+                    cands = arbs_2b[tick_hm]["approved_signals"]
+                elif sname == "V3_1_PLAYBOOK_2B_SYM":
+                    cands = arbs_2b_sym[tick_hm]["approved_signals"]
+                elif sname == "V3_1_PLAYBOOK_2A_ORB_RS":
+                    cands = [s for s in arbs_comb[tick_hm]["approved_signals"] if s.get("playbook") == "ORB30_RS_CONTINUATION"]
+                else:
+                    cands = arbs_comb[tick_hm]["approved_signals"]
+
+                if cands:
+                    bridge.reserve_book2_pending_limit_orders(cands, now_dt=dt_tick, allow_broker_probe=False)
+
+            acct_end = bridge.get_arena_accounting(now_dt=datetime.strptime(f"{d_s} 15:15:00", "%Y-%m-%d %H:%M:%S"))
+            day_curves[sname].append(float(acct_end["current_equity_inr"]))
 
     out_summary: Dict[str, Any] = {
         "oos_window": f"{vdays[oos_start_idx]} .. {vdays[-1]}",
         "oos_sessions": len(vdays) - oos_start_idx,
+        "execution_engine": "ConsensusArenaExecutionBridge_EXACT",
+        "sim_vs_prod_execution_engine": "ConsensusArenaExecutionBridge_EXACT",
+        "unrealistic_leverage_used": 1.0,
         "n_trials_logged": len(strategies) + 1,
         "strategies": {},
         "combined_playbook_breakdown": {},
         "matched_cohort_decomposition": {},
     }
+
+    playbook_breakdown: Dict[str, List[float]] = defaultdict(list)
     for sname in strategies:
-        pnls = strat_pnls[sname]
-        eq = capital_inr
-        curve = [eq]
-        for dp in strat_day_pnls[sname]:
-            eq += dp
-            curve.append(eq)
+        bridge = bridges[sname]
+        pos_b = bridge.get_positions_and_reservations(limit=None)
+        closed_p = pos_b["closed_positions"]
+        pnls = [float(p["net_pnl_inr"]) for p in closed_p]
+        wins = sum(1 for p in pnls if p > 0)
         tot_net = sum(pnls)
+        realized_b2 = float(pos_b["accounting"]["realized_pnl_inr"])
+        assert abs(tot_net - realized_b2) <= 0.05, f"Book2 P&L mismatch for {sname}: {tot_net} vs {realized_b2}"
+        curve = day_curves[sname]
         out_summary["strategies"][sname] = {
             "net_pnl_inr": round(tot_net, 2),
             "ret_pct": round(tot_net / capital_inr * 100.0, 2),
-            "trades": strat_trades[sname],
-            "win_rate_pct": round(strat_wins[sname] / max(1, strat_trades[sname]) * 100.0, 1) if strat_trades[sname] else 0.0,
+            "trades": len(pnls),
+            "win_rate_pct": round(wins / max(1, len(pnls)) * 100.0, 1) if pnls else 0.0,
             "pf": _pf_from_pnls(pnls),
             "max_dd_pct": _max_dd_pct(curve),
         }
+        if sname == "V3_1_COMBINED_2A_2B_SHORT":
+            for p in closed_p:
+                try:
+                    pb = str((json.loads(p.get("details_json") or "{}")).get("playbook") or "SWEEP_REVERSAL")
+                except Exception:
+                    pb = "SWEEP_REVERSAL"
+                playbook_breakdown[pb].append(float(p["net_pnl_inr"]))
+
+        # Audit zero same-bar slot reuse across closed exit_time vs new pending order creation timestamps
+        sid_b2 = pos_b["accounting"]["session_id"]
+        max_slots = int(pos_b["accounting"]["book2_slots"]["max"])
+        closed_ts_counts: Dict[str, int] = defaultdict(int)
+        for p in closed_p:
+            if p.get("exit_time"):
+                closed_ts_counts[str(p["exit_time"])] += 1
+        pend_rows = conn.execute(
+            "SELECT created_at FROM consensus_v3_pending_orders WHERE session_id = ? AND book = 'BOOK2_INTRADAY_MIS_SNIFFER'",
+            (sid_b2,),
+        ).fetchall()
+        created_ts_counts: Dict[str, int] = defaultdict(int)
+        for pr in pend_rows:
+            if pr[0]:
+                created_ts_counts[str(pr[0])] += 1
+        for ts_k, c_new in created_ts_counts.items():
+            # At tick `ts_k`, open positions + c_new + closed_ts_counts[ts_k] must never exceed max_slots
+            if closed_ts_counts.get(ts_k, 0) > 0:
+                open_at_ts = sum(
+                    1
+                    for p in closed_p
+                    if str(p.get("entry_time") or "") < ts_k and str(p.get("exit_time") or "9999") > ts_k
+                )
+                if (open_at_ts + c_new + closed_ts_counts[ts_k]) > max_slots:
+                    same_bar_reuses_detected += 1
+
+    out_summary["same_bar_slot_reuses"] = same_bar_reuses_detected
+
     for pb, pnls in playbook_breakdown.items():
         wins_pb = sum(1 for p in pnls if p > 0)
         out_summary["combined_playbook_breakdown"][pb] = {
@@ -731,19 +883,78 @@ def _simulate_book2_walkforward(
             "pf": _pf_from_pnls(pnls),
         }
 
+    # Uncensored Matched-Opportunity Decomposition on `Ω_qlib`
+    n_tot = len(uncensored_qlib_records)
+    app_recs = [r for r in uncensored_qlib_records if r["v3_1_approved"]]
+    rej_recs = [r for r in uncensored_qlib_records if not r["v3_1_approved"]]
+    k_app = len(app_recs)
+    m_rej = len(rej_recs)
+
+    all_vals = [r["net_pnl_inr"] for r in uncensored_qlib_records]
+    app_vals = [r["net_pnl_inr"] for r in app_recs]
+    rej_vals = [r["net_pnl_inr"] for r in rej_recs]
+
+    mean_all = (sum(all_vals) / n_tot) if n_tot else 0.0
+    mean_app = (sum(app_vals) / k_app) if k_app else 0.0
+    mean_rej = (sum(rej_vals) / m_rej) if m_rej else 0.0
+
+    filled_all = [r["net_pnl_inr"] for r in uncensored_qlib_records if r["filled"]]
+    filled_app = [r["net_pnl_inr"] for r in app_recs if r["filled"]]
+    filled_rej = [r["net_pnl_inr"] for r in rej_recs if r["filled"]]
+    f_mean_all = (sum(filled_all) / len(filled_all)) if filled_all else 0.0
+    f_mean_app = (sum(filled_app) / len(filled_app)) if filled_app else 0.0
+    f_mean_rej = (sum(filled_rej) / len(filled_rej)) if filled_rej else 0.0
+
+    pure_skill_total = k_app * (mean_app - mean_all)
+    vol_saving_total = m_rej * (-mean_all)
+    raw_total_diff = sum(app_vals) - sum(all_vals)
+    decomp_err = (pure_skill_total + vol_saving_total) - raw_total_diff
+
+    p_value = 1.0
+    if n_tot > 0 and 0 < k_app < n_tot:
+        rng = random.Random(42)
+        n_perm = 2000
+        ge_cnt = 0
+        for _ in range(n_perm):
+            samp = rng.sample(all_vals, k_app)
+            if (sum(samp) / k_app) >= mean_app - 1e-12:
+                ge_cnt += 1
+        p_value = round(ge_cnt / n_perm, 4)
+
     qlib_solo_net = out_summary["strategies"]["QLIB_SOLO_2B_SHORT"]["net_pnl_inr"]
     v3_2b_net = out_summary["strategies"]["V3_1_PLAYBOOK_2B_SHORT"]["net_pnl_inr"]
     v3_2b_trades = out_summary["strategies"]["V3_1_PLAYBOOK_2B_SHORT"]["trades"]
-    abstained_pnls = [x["net"] for x in matched_0ml_tags if not x["v3_1_approved"]]
+    stateful_delta = round(v3_2b_net - qlib_solo_net, 2)
+
     out_summary["matched_cohort_decomposition"] = {
-        "total_pdh_sweep_opportunities": len(matched_0ml_tags),
-        "0ml_mean_pnl_inr": round(sum(x["net"] for x in matched_0ml_tags) / max(1, len(matched_0ml_tags)), 2) if matched_0ml_tags else 0.0,
+        "uncensored_qlib_candidates_n": n_tot,
+        "approved_candidates_k": k_app,
+        "abstained_candidates_m": m_rej,
+        "all_qlib_mean_net_pnl_inr": round(mean_all, 2),
+        "approved_mean_net_pnl_inr": round(mean_app, 2),
+        "abstained_mean_net_pnl_inr": round(mean_rej, 2),
+        "filled_qlib_n": len(filled_all),
+        "filled_approved_k": len(filled_app),
+        "filled_abstained_m": len(filled_rej),
+        "filled_qlib_mean_net_pnl_inr": round(f_mean_all, 2),
+        "filled_approved_mean_net_pnl_inr": round(f_mean_app, 2),
+        "filled_abstained_mean_net_pnl_inr": round(f_mean_rej, 2),
+        "per_trade_selection_edge_vs_all_inr": round(mean_app - mean_all, 2),
+        "approved_vs_abstained_spread_inr": round(mean_app - mean_rej, 2),
+        "pure_selection_skill_total_inr": round(pure_skill_total, 2),
+        "abstention_volume_saving_inr": round(vol_saving_total, 2),
+        "decomposition_identity_error_inr": round(decomp_err, 6),
+        "permutation_p_value": p_value,
+        "stateful_portfolio_delta_vs_qlib_inr": stateful_delta,
+        # Preserved UI-compatible summary keys
+        "total_pdh_sweep_opportunities": n_tot,
+        "0ml_mean_pnl_inr": round(mean_all, 2),
         "qlib_solo_net_pnl_inr": qlib_solo_net,
         "v3_1_2b_short_net_pnl_inr": v3_2b_net,
         "v3_1_2b_short_mean_pnl_inr": round(v3_2b_net / max(1, v3_2b_trades), 2) if v3_2b_trades else 0.0,
-        "abstained_cohort_mean_pnl_inr": round(sum(abstained_pnls) / max(1, len(abstained_pnls)), 2) if abstained_pnls else 0.0,
-        "abstained_cohort_count": len(abstained_pnls),
-        "legacy_incremental_lift_inr": round(v3_2b_net - qlib_solo_net, 2),
+        "abstained_cohort_mean_pnl_inr": round(mean_rej, 2),
+        "abstained_cohort_count": m_rej,
+        "legacy_incremental_lift_inr": stateful_delta,
     }
     return out_summary
 
@@ -754,8 +965,8 @@ def _fit_v3_0_5feat_baseline(conn: sqlite3.Connection, cutoff: str) -> Dict[str,
     raw_1d: Dict[str, Dict[str, Tuple[float, float, float, float]]] = defaultdict(dict)
     for sym, dt_s, bo, bh, bl, bc in conn.execute(
         "SELECT ticker, date, open, high, low, close FROM ohlcv "
-        "WHERE timeframe='1d' AND date >= '2018-01-01' AND date <= ? ORDER BY ticker, date ASC",
-        (f"{cutoff} 23:59:59",),
+        "WHERE timeframe='1d' AND date >= '2018-01-01' AND substr(date,1,10) <= ? ORDER BY ticker, date ASC",
+        (cutoff,),
     ):
         if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
             raw_1d[sym][str(dt_s)[:10]] = (float(bo), float(bh), float(bl), float(bc))
@@ -821,8 +1032,8 @@ def _fit_rejected_9f_trial(conn: sqlite3.Connection, cutoff: str, l2_penalty: fl
     raw_1d: Dict[str, Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
     for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(
         "SELECT ticker, date, open, high, low, close, volume FROM ohlcv "
-        "WHERE timeframe='1d' AND date >= '2018-01-01' AND date <= ? ORDER BY ticker, date ASC",
-        (f"{cutoff} 23:59:59",),
+        "WHERE timeframe='1d' AND date >= '2018-01-01' AND substr(date,1,10) <= ? ORDER BY ticker, date ASC",
+        (cutoff,),
     ):
         if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
             raw_1d[sym][str(dt_s)[:10]] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
@@ -919,16 +1130,16 @@ def run_full_empirical_audit(db_path: Optional[str] = None) -> Dict[str, Any]:
     import sys
     target_db = db_path or resolve_v3_db_path()
     ro_conn = _ro_sqlite(target_db)
-    print("[AuditRunner] Copying F&O-181 1d+15m into indexed in-memory SQLite...", file=sys.stderr, flush=True)
+    print("[AuditRunner] Copying clean F&O-181 1d+15m into indexed in-memory SQLite...", file=sys.stderr, flush=True)
     mem_conn = _build_indexed_fno_memory_conn(ro_conn)
     ro_conn.close()
     conn = mem_conn
     try:
         vdays, raw_1d = _load_daily_panel(conn)
+        precomputed_b1 = _precompute_book1_daily_snapshots(vdays, raw_1d)
         qf = QlibHorizonForecaster(model_dir=tempfile.gettempdir())
-        print(f"[AuditRunner] Loaded {len(vdays)} daily days. Running Book 1 Lockbox + Forward...", file=sys.stderr, flush=True)
+        print(f"[AuditRunner] Loaded {len(vdays)} daily days. Running Exact-Bridge Book 1 Lockbox + Forward...", file=sys.stderr, flush=True)
 
-        # Book 1 Lockbox: trained strictly <= 2024-11-25 (with 22d embargo), evaluated 2025-01-01 .. 2026-11-27
         v30_2024 = _fit_v3_0_5feat_baseline(conn, "2024-11-25")
         v30_2026 = _fit_v3_0_5feat_baseline(conn, "2026-08-21")
         v31_5f_2024 = qf.fit_book1_20d_causal(conn, max_train_date="2024-11-25", l2_penalty=3000.0)
@@ -936,16 +1147,18 @@ def run_full_empirical_audit(db_path: Optional[str] = None) -> Dict[str, Any]:
 
         b1_l2_trials = [3000.0, 4000.0, 6000.0]
         b1_lockbox_res = {
-            "ew_benchmark": _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "EW_BENCHMARK"),
-            "published_12_1_mom": _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "PUBLISHED_12_1_MOM"),
-            "v3_0_5feat_l2_3000": _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "QLIB_5F", qlib_artifact=v30_2024),
-            "v3_1_5f_shrunk_l2_3000": _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "QLIB_5F_SHRUNK", qlib_artifact=v31_5f_2024),
+            "ew_benchmark": _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "EW_BENCHMARK", precomputed_snaps=precomputed_b1),
+            "published_12_1_mom": _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "PUBLISHED_12_1_MOM", execution_mode=MODE_DUAL_FUNDED_ARENA, precomputed_snaps=precomputed_b1),
+            "v3_0_5feat_l2_3000": _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "QLIB_5F", qlib_artifact=v30_2024, execution_mode=MODE_DUAL_FUNDED_ARENA, precomputed_snaps=precomputed_b1),
+            "v3_1_5f_shrunk_l2_3000": _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "QLIB_5F_SHRUNK", qlib_artifact=v31_5f_2024, execution_mode=MODE_DUAL_FUNDED_ARENA, precomputed_snaps=precomputed_b1),
+            "v3_1_5f_cnc_only_100pct": _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "QLIB_5F_SHRUNK", qlib_artifact=v31_5f_2024, execution_mode=MODE_BOOK1_SWING_CNC, precomputed_snaps=precomputed_b1),
         }
         b1_fwd_res = {
-            "ew_benchmark": _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "EW_BENCHMARK"),
-            "published_12_1_mom": _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "PUBLISHED_12_1_MOM"),
-            "v3_0_5feat_l2_3000": _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "QLIB_5F", qlib_artifact=v30_2026),
-            "v3_1_5f_shrunk_l2_3000": _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "QLIB_5F_SHRUNK", qlib_artifact=v31_5f_2026),
+            "ew_benchmark": _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "EW_BENCHMARK", precomputed_snaps=precomputed_b1),
+            "published_12_1_mom": _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "PUBLISHED_12_1_MOM", execution_mode=MODE_DUAL_FUNDED_ARENA, precomputed_snaps=precomputed_b1),
+            "v3_0_5feat_l2_3000": _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "QLIB_5F", qlib_artifact=v30_2026, execution_mode=MODE_DUAL_FUNDED_ARENA, precomputed_snaps=precomputed_b1),
+            "v3_1_5f_shrunk_l2_3000": _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "QLIB_5F_SHRUNK", qlib_artifact=v31_5f_2026, execution_mode=MODE_DUAL_FUNDED_ARENA, precomputed_snaps=precomputed_b1),
+            "v3_1_5f_cnc_only_100pct": _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "QLIB_5F_SHRUNK", qlib_artifact=v31_5f_2026, execution_mode=MODE_BOOK1_SWING_CNC, precomputed_snaps=precomputed_b1),
         }
 
         val_ic_2024 = {"v3_1_5f_shrunk_l2_3000": v31_5f_2024.get("val_rank_ic")}
@@ -956,17 +1169,20 @@ def run_full_empirical_audit(db_path: Optional[str] = None) -> Dict[str, Any]:
             key = f"v3_1_rejected_9f_l2_{int(l2)}"
             val_ic_2024[key] = a24_9f.get("val_rank_ic")
             val_ic_2026[key] = a26_9f.get("val_rank_ic")
-            b1_lockbox_res[key] = _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "QLIB_9F", qlib_artifact=a24_9f)
-            b1_fwd_res[key] = _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "QLIB_9F", qlib_artifact=a26_9f)
+            b1_lockbox_res[key] = _simulate_book1_window(conn, vdays, raw_1d, "2025-01-01", "2026-11-27", "QLIB_9F", qlib_artifact=a24_9f, execution_mode=MODE_DUAL_FUNDED_ARENA, precomputed_snaps=precomputed_b1)
+            b1_fwd_res[key] = _simulate_book1_window(conn, vdays, raw_1d, "2026-09-25", "2026-11-27", "QLIB_9F", qlib_artifact=a26_9f, execution_mode=MODE_DUAL_FUNDED_ARENA, precomputed_snaps=precomputed_b1)
 
-        print("[AuditRunner] Running Book 2 Expanding Walk-Forward...", file=sys.stderr, flush=True)
+        print("[AuditRunner] Running Exact-Bridge Book 2 Expanding Walk-Forward + Uncensored Decomposition...", file=sys.stderr, flush=True)
         b2_wf = _simulate_book2_walkforward(conn, target_db)
 
         return {
             "generated_at": datetime.now().isoformat(),
+            "sim_vs_prod_execution_engine": "ConsensusArenaExecutionBridge_EXACT",
             "book1_audit": {
                 "n_trials_logged": 2 + len(b1_l2_trials),
                 "selected_champion": "v3_1_5f_shrunk_l2_3000",
+                "execution_engine": "ConsensusArenaExecutionBridge_EXACT",
+                "primary_execution_mode": MODE_DUAL_FUNDED_ARENA,
                 "lockbox_2025_2026": b1_lockbox_res,
                 "post_sept_forward_2026": b1_fwd_res,
                 "sample_val_rank_ic_2024": val_ic_2024,

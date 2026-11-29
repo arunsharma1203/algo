@@ -132,7 +132,8 @@ class QlibScanners:
         tickers: Optional[List[str]] = None,
         top_k: int = 5,
         min_score: float = 0.0,
-        universe_preset: Optional[str] = None
+        universe_preset: Optional[str] = None,
+        as_of_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Executes Qlib Swing Scanner on daily Indian equity data.
@@ -234,10 +235,13 @@ class QlibScanners:
                 details={"scan_id": scan_id, "strategy": "SWING", "engine": "QLIB", "freshness": freshness}
             )
 
-            # 2. Model Loading (Fail-Closed)
+            # 2. Model Loading (Fail-Closed + Historical Cutoff Guard)
             t_stage = time.time()
             try:
-                model, manifest = QlibModelRegistry.load_active_model("SWING")
+                if as_of_date:
+                    model, manifest = QlibModelRegistry.load_active_model("SWING", as_of_date=as_of_date)
+                else:
+                    model, manifest = QlibModelRegistry.load_active_model("SWING")
             except Exception as e:
                 logger.error(f"[QlibSwingScanner] Model load failed: {e}")
                 MasterLogger.log_event(
@@ -332,6 +336,18 @@ class QlibScanners:
                 raise ValueError(f"Insufficient daily calendar bars in Qlib provider: {len(cal)} < 40")
 
             cal_dates = [pd.to_datetime(d).strftime("%Y-%m-%d") for d in cal]
+            ist_tz = timezone(timedelta(hours=5, minutes=30))
+            now_ist_dt = datetime.now(timezone.utc).astimezone(ist_tz).replace(tzinfo=None)
+            if as_of_date:
+                raw_d = str(as_of_date).strip().replace("T", " ")
+                eval_day = raw_d[:10]
+                eval_hm = raw_d[11:16] if len(raw_d) >= 16 else "15:45"
+                cal_dates = [d for d in cal_dates if (d < eval_day if eval_hm < "15:35" else d <= eval_day)]
+            elif now_ist_dt.weekday() < 5 and now_ist_dt.strftime("%H:%M") < "15:35":
+                today_s = now_ist_dt.strftime("%Y-%m-%d")
+                cal_dates = [d for d in cal_dates if d < today_s]
+            if not cal_dates:
+                raise ValueError("No completed daily bars available before causal evaluation cutoff.")
             start_date = cal_dates[-60] if len(cal_dates) >= 60 else cal_dates[0]
             end_date = cal_dates[-1]
 
@@ -409,8 +425,16 @@ class QlibScanners:
                     "reason": "Qlib feature extraction returned empty dataset."
                 }
 
-            # 6. Extract Latest Date Slice with Multi-Symbol Coverage
+            # 6. Extract Latest Completed Date Slice with Multi-Symbol Coverage
             dates = df_feat.index.get_level_values(0).unique().sort_values()
+            end_cutoff_d = str(end_date)[:10]
+            dates = [d for d in dates if pd.to_datetime(d).strftime("%Y-%m-%d") <= end_cutoff_d]
+            if not dates:
+                return {
+                    "engine": "QLIB", "strategy": "SWING", "status": "NO_DATA",
+                    "scan_id": scan_id, "model_id": model_id, "model_hash": model_hash,
+                    "recommendations": [], "reason": f"No completed daily bars <= {end_cutoff_d}"
+                }
             # Select latest date that has substantial symbol representation
             selected_date = dates[-1]
             for d in reversed(dates):
@@ -481,32 +505,35 @@ class QlibScanners:
             recommendations = []
             rejected_candidates = []
 
-            # Market Regime Protection State (Query Authoritative Macro Engine)
+            # Market Regime Protection State (Query Authoritative Macro Engine — skipped in historical replay)
+            is_historical_replay = bool(as_of_date is not None)
             macro_regime_info = {}
             is_bearish_regime = False
-            try:
-                from app.analytics.macro_engine import get_macro_regime, is_direction_permitted
-                macro_regime_info = get_macro_regime()
-                is_bearish_regime = (macro_regime_info.get("regime_verdict") == "BEAR_DISTRIBUTION")
-            except Exception as me:
-                logger.debug(f"Could not fetch macro regime: {me}")
+            if not is_historical_replay:
+                try:
+                    from app.analytics.macro_engine import get_macro_regime, is_direction_permitted
+                    macro_regime_info = get_macro_regime()
+                    is_bearish_regime = (macro_regime_info.get("regime_verdict") == "BEAR_DISTRIBUTION")
+                except Exception as me:
+                    logger.debug(f"Could not fetch macro regime: {me}")
 
             regime_min_score = min_score
             regime_min_rank = 50.0
 
-            # Retrieve prices across active window (30 calendar days for 14-period True ATR)
+            # Retrieve prices across active window (30 calendar days for 14-period True ATR), bounded <= end_cutoff_d
             price_start = cal_dates[-30] if len(cal_dates) >= 30 else cal_dates[0]
             df_prices = D.features(
                 clean_symbols,
                 ["$close", "$high", "$low"],
                 start_time=price_start,
+                end_time=end_cutoff_d,
                 freq="day"
             )
 
-            # Pre-fetch live quotes in ONE bulk API request for all top candidate instruments
+            # Pre-fetch live quotes in ONE bulk API request for all top candidate instruments (live mode only)
             candidate_tickers = [clean_map.get(s, f"{s}.NS") for s, sc in preds_sorted.items() if float(sc) >= min_score][:max(top_k * 3, 50)]
             bulk_candidate_quotes = {}
-            if candidate_tickers:
+            if candidate_tickers and not is_historical_replay:
                 try:
                     from app.data.market_provider import get_bulk_live_quotes_with_meta
                     bulk_candidate_quotes = get_bulk_live_quotes_with_meta(candidate_tickers)
@@ -531,27 +558,28 @@ class QlibScanners:
                 rank_idx = list(preds_sorted.index).index(sym)
                 rank_percentile = round((len(preds_sorted) - rank_idx) / max(len(preds_sorted), 1) * 100.0, 1)
 
-                # Market Regime Protective Filter (Hard block during BEAR_DISTRIBUTION)
-                try:
-                    from app.analytics.macro_engine import is_direction_permitted
-                    dir_permitted, dir_reason = is_direction_permitted("BUY", trade_type="SWING", macro_state=macro_regime_info)
-                    if not dir_permitted:
+                # Market Regime Protective Filter (Hard block during BEAR_DISTRIBUTION; skipped in historical replay)
+                if not is_historical_replay:
+                    try:
+                        from app.analytics.macro_engine import is_direction_permitted
+                        dir_permitted, dir_reason = is_direction_permitted("BUY", trade_type="SWING", macro_state=macro_regime_info)
+                        if not dir_permitted:
+                            if len(rejected_candidates) < 10:
+                                rejected_candidates.append({
+                                    "ticker": orig_ticker,
+                                    "reason": f"MACRO_REGIME_BLOCK: {dir_reason}"
+                                })
+                            continue
+                    except Exception:
+                        pass
+
+                    if is_bearish_regime:
                         if len(rejected_candidates) < 10:
                             rejected_candidates.append({
                                 "ticker": orig_ticker,
-                                "reason": f"MACRO_REGIME_BLOCK: {dir_reason}"
+                                "reason": "Market Regime Gate: Cash-equity swing BUY disallowed during BEAR_DISTRIBUTION"
                             })
                         continue
-                except Exception:
-                    pass
-
-                if is_bearish_regime:
-                    if len(rejected_candidates) < 10:
-                        rejected_candidates.append({
-                            "ticker": orig_ticker,
-                            "reason": "Market Regime Gate: Cash-equity swing BUY disallowed during BEAR_DISTRIBUTION"
-                        })
-                    continue
 
                 if len(recommendations) >= top_k:
                     break
@@ -571,23 +599,22 @@ class QlibScanners:
                 except Exception:
                     pass
 
-                # Override stale Qlib binary price with fresh Upstox REAL_TIME LTP.
-                # Rate limit: upstox_limiter is enforced inside get_live_quote_with_meta/get_bulk_live_quotes_with_meta.
-                # Falls back gracefully: if Upstox unavailable, keeps Qlib binary ltp.
-                try:
-                    _ltp_meta = bulk_candidate_quotes.get(orig_ticker)
-                    if not _ltp_meta or _ltp_meta.get("price") is None:
-                        from app.data.market_provider import get_live_quote_with_meta
-                        _ltp_meta = get_live_quote_with_meta(orig_ticker)
-                    if (
-                        _ltp_meta
-                        and _ltp_meta.get("quote_freshness") == "REAL_TIME"
-                        and isinstance(_ltp_meta.get("price"), (int, float))
-                        and float(_ltp_meta["price"]) > 0
-                    ):
-                        ltp = float(_ltp_meta["price"])
-                except Exception:
-                    pass
+                # Override stale Qlib binary price with fresh Upstox REAL_TIME LTP (live mode only).
+                if not is_historical_replay:
+                    try:
+                        _ltp_meta = bulk_candidate_quotes.get(orig_ticker)
+                        if not _ltp_meta or _ltp_meta.get("price") is None:
+                            from app.data.market_provider import get_live_quote_with_meta
+                            _ltp_meta = get_live_quote_with_meta(orig_ticker)
+                        if (
+                            _ltp_meta
+                            and _ltp_meta.get("quote_freshness") == "REAL_TIME"
+                            and isinstance(_ltp_meta.get("price"), (int, float))
+                            and float(_ltp_meta["price"]) > 0
+                        ):
+                            ltp = float(_ltp_meta["price"])
+                    except Exception:
+                        pass
 
                 if ltp is None or ltp <= 0 or np.isnan(ltp):
                     if len(rejected_candidates) < 10:
@@ -779,7 +806,8 @@ class QlibScanners:
         top_k: int = 5,
         min_score: float = 0.0,
         universe: Optional[str] = None,
-        enforce_time_cutoff: bool = False
+        enforce_time_cutoff: bool = False,
+        as_of_ts: Optional[str] = None,
     ) -> Dict[str, Any]:
 
         """
@@ -964,7 +992,10 @@ class QlibScanners:
 
             t_stage = time.time()
             try:
-                model, manifest = QlibModelRegistry.load_active_model("INTRADAY")
+                if as_of_ts:
+                    model, manifest = QlibModelRegistry.load_active_model("INTRADAY", as_of_date=str(as_of_ts)[:10])
+                else:
+                    model, manifest = QlibModelRegistry.load_active_model("INTRADAY")
             except Exception as e:
                 MasterLogger.log_event(
                     category="SCAN_QLIB",
@@ -1013,7 +1044,27 @@ class QlibScanners:
                 raise ValueError(f"Insufficient 15m calendar bars: {len(cal)} < 40")
 
             cal_dates = [pd.to_datetime(d).strftime("%Y-%m-%d %H:%M:%S") for d in cal]
-            start_time = cal_dates[-50]
+            ist_tz = timezone(timedelta(hours=5, minutes=30))
+            now_ist_dt = datetime.now(timezone.utc).astimezone(ist_tz).replace(tzinfo=None)
+            completed_15m_cutoff_s: Optional[str] = None
+            is_historical_replay = bool(as_of_ts is not None)
+            replay_dt: Optional[datetime] = None
+            if as_of_ts:
+                norm_as_of = str(as_of_ts).strip().replace("T", " ")[:19]
+                dec_dt = datetime.strptime(norm_as_of, "%Y-%m-%d %H:%M:%S" if len(norm_as_of) >= 19 else "%Y-%m-%d %H:%M")
+                replay_dt = dec_dt
+                completed_15m_cutoff_s = (dec_dt - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+                cal_dates = [d for d in cal_dates if d <= completed_15m_cutoff_s]
+            elif now_ist_dt.weekday() < 5 and "09:15" <= now_ist_dt.strftime("%H:%M") <= "15:30":
+                completed_15m_cutoff_s = (now_ist_dt - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+                cal_dates = [d for d in cal_dates if d <= completed_15m_cutoff_s]
+            if not cal_dates:
+                return {
+                    "engine": "QLIB", "strategy": "INTRADAY", "status": "NO_DATA",
+                    "scan_id": scan_id, "model_id": model_id, "model_hash": model_hash,
+                    "recommendations": []
+                }
+            start_time = cal_dates[-50] if len(cal_dates) >= 50 else cal_dates[0]
             end_time = cal_dates[-1]
 
             MasterLogger.log_event(
@@ -1075,6 +1126,17 @@ class QlibScanners:
                 }
 
             dates = df_feat.index.get_level_values(0).unique().sort_values()
+            if completed_15m_cutoff_s:
+                dates = [
+                    d for d in dates
+                    if pd.to_datetime(d).tz_localize(None).strftime("%Y-%m-%d %H:%M:%S") <= completed_15m_cutoff_s
+                ]
+            if not dates:
+                return {
+                    "engine": "QLIB", "strategy": "INTRADAY", "status": "NO_DATA",
+                    "scan_id": scan_id, "model_id": model_id, "model_hash": model_hash,
+                    "recommendations": []
+                }
             latest_time = dates[-1]
             # Ensure multi-symbol coverage: select latest timestamp with substantial representation
             for d in reversed(dates):
@@ -1138,17 +1200,18 @@ class QlibScanners:
                 }
             )
 
-            # Market Regime State (Query Authoritative Macro Engine)
+            # Market Regime State (Query Authoritative Macro Engine — live mode only)
             macro_regime_info = {}
             is_bearish_regime = False
             intraday_regime = "INTRADAY_NEUTRAL_CHOP"
-            try:
-                from app.analytics.macro_engine import get_macro_regime
-                macro_regime_info = get_macro_regime()
-                intraday_regime = macro_regime_info.get("intraday_regime_verdict", "INTRADAY_NEUTRAL_CHOP")
-                is_bearish_regime = (intraday_regime == "INTRADAY_BEAR_PRESSURE")
-            except Exception as me:
-                logger.debug(f"Could not fetch macro regime for intraday: {me}")
+            if not is_historical_replay:
+                try:
+                    from app.analytics.macro_engine import get_macro_regime
+                    macro_regime_info = get_macro_regime()
+                    intraday_regime = macro_regime_info.get("intraday_regime_verdict", "INTRADAY_NEUTRAL_CHOP")
+                    is_bearish_regime = (intraday_regime == "INTRADAY_BEAR_PRESSURE")
+                except Exception as me:
+                    logger.debug(f"Could not fetch macro regime for intraday: {me}")
 
             # Rank candidates by absolute alpha conviction |score| (so both Long and Short setups compete fairly)
             ranked_items = sorted(preds.items(), key=lambda x: abs(float(x[1])), reverse=True)
@@ -1159,10 +1222,10 @@ class QlibScanners:
             df_prices = D.features(clean_symbols, ["$close"], start_time=price_start, end_time=end_time, freq="15min")
 
             effective_min_score = max(min_score, 0.0)
-            # Pre-fetch live quotes in ONE bulk API request for all top candidate instruments
+            # Pre-fetch live quotes in ONE bulk API request for all top candidate instruments (live mode only)
             candidate_tickers = [clean_map.get(s, f"{s}.NS") for s, sc in ranked_items if abs(float(sc)) > effective_min_score][:max(top_k * 3, 50)]
             bulk_candidate_quotes = {}
-            if candidate_tickers:
+            if candidate_tickers and not is_historical_replay:
                 try:
                     from app.data.market_provider import get_bulk_live_quotes_with_meta
                     bulk_candidate_quotes = get_bulk_live_quotes_with_meta(candidate_tickers)
@@ -1200,23 +1263,22 @@ class QlibScanners:
                 except Exception:
                     ltp = None
 
-                # Override stale Qlib binary price with fresh Upstox REAL_TIME LTP.
-                # Rate limit: upstox_limiter is enforced inside get_live_quote_with_meta/get_bulk_live_quotes_with_meta.
-                # Falls back gracefully: if Upstox unavailable, keeps Qlib binary ltp.
-                try:
-                    _ltp_meta = bulk_candidate_quotes.get(orig_ticker)
-                    if not _ltp_meta or _ltp_meta.get("price") is None:
-                        from app.data.market_provider import get_live_quote_with_meta
-                        _ltp_meta = get_live_quote_with_meta(orig_ticker)
-                    if (
-                        _ltp_meta
-                        and _ltp_meta.get("quote_freshness") == "REAL_TIME"
-                        and isinstance(_ltp_meta.get("price"), (int, float))
-                        and float(_ltp_meta["price"]) > 0
-                    ):
-                        ltp = float(_ltp_meta["price"])
-                except Exception:
-                    pass
+                # Override stale Qlib binary price with fresh Upstox REAL_TIME LTP (live mode only).
+                if not is_historical_replay:
+                    try:
+                        _ltp_meta = bulk_candidate_quotes.get(orig_ticker)
+                        if not _ltp_meta or _ltp_meta.get("price") is None:
+                            from app.data.market_provider import get_live_quote_with_meta
+                            _ltp_meta = get_live_quote_with_meta(orig_ticker)
+                        if (
+                            _ltp_meta
+                            and _ltp_meta.get("quote_freshness") == "REAL_TIME"
+                            and isinstance(_ltp_meta.get("price"), (int, float))
+                            and float(_ltp_meta["price"]) > 0
+                        ):
+                            ltp = float(_ltp_meta["price"])
+                    except Exception:
+                        pass
 
                 if ltp is None or ltp <= 0 or np.isnan(ltp):
                     if len(rejected_candidates) < 10:
@@ -1237,19 +1299,20 @@ class QlibScanners:
                 is_bullish = bool(score_val >= 0.0)
                 trade_direction = "BUY" if is_bullish else "SELL"
 
-                # Macro Regime Directional Gating (Suppresses counter-trend setups)
-                try:
-                    from app.analytics.macro_engine import is_direction_permitted
-                    macro_ok, macro_reason = is_direction_permitted(trade_direction, trade_type="INTRADAY")
-                    if not macro_ok:
-                        if len(rejected_candidates) < 10:
-                            rejected_candidates.append({
-                                "ticker": orig_ticker,
-                                "reason": f"MACRO_REGIME_BLOCK: {macro_reason}"
-                            })
-                        continue
-                except Exception as me:
-                    logger.debug(f"Macro check skipped: {me}")
+                # Macro Regime Directional Gating (live mode only; skipped in historical replay)
+                if not is_historical_replay:
+                    try:
+                        from app.analytics.macro_engine import is_direction_permitted
+                        macro_ok, macro_reason = is_direction_permitted(trade_direction, trade_type="INTRADAY")
+                        if not macro_ok:
+                            if len(rejected_candidates) < 10:
+                                rejected_candidates.append({
+                                    "ticker": orig_ticker,
+                                    "reason": f"MACRO_REGIME_BLOCK: {macro_reason}"
+                                })
+                            continue
+                    except Exception as me:
+                        logger.debug(f"Macro check skipped: {me}")
 
                 if is_bullish:
                     sl_price = round(ltp * 0.992, 2)   # 0.8% below entry
@@ -1258,18 +1321,25 @@ class QlibScanners:
                     sl_price = round(ltp * 1.008, 2)   # 0.8% above entry
                     tp_price = round(ltp * 0.984, 2)   # 1.6% below entry
 
-                # Dynamic Runway & Cutoff Gate: Validates remaining bars vs target distance
+                # Dynamic Runway & Cutoff Gate: Validates remaining bars vs target distance (point-in-time on replay)
                 time_warning = None
                 try:
-                    from app.data.data_gateway import DataGateway
-                    if DataGateway.is_market_open():
+                    if is_historical_replay and replay_dt is not None:
+                        mkt_open_eval = "09:15" <= replay_dt.strftime("%H:%M") <= "15:30"
+                        runway_now_dt = replay_dt
+                    else:
+                        from app.data.data_gateway import DataGateway
+                        mkt_open_eval = DataGateway.is_market_open()
+                        runway_now_dt = None
+                    if mkt_open_eval:
                         from app.analytics.trading_constants import evaluate_intraday_runway
                         # Approximate 15m ATR as 0.8% of LTP (realistic 80 bps 15m equity volatility; 0.25% was blocking all afternoon trades)
                         approx_atr_15m = max(round(ltp * 0.008, 2), 0.05)
                         runway_ok, runway_reason = evaluate_intraday_runway(
                             entry_price=ltp,
                             target_price=tp_price,
-                            atr_15m=approx_atr_15m
+                            atr_15m=approx_atr_15m,
+                            now_dt=runway_now_dt,
                         )
                         if not runway_ok:
                             if enforce_time_cutoff:

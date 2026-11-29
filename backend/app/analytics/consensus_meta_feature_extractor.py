@@ -288,14 +288,38 @@ class ConsensusMetaFeatureExtractor:
             features["bull_in_bear"] = 1.0 if (is_buy and is_bear_regime) else 0.0
             features["bear_in_bear"] = 1.0 if ((not is_buy) and is_bear_regime) else 0.0
 
-            # GROUP E: F&O Context
-            cursor.execute("""
-                SELECT pcr, bias, spot_price, max_pain, call_walls, put_walls
-                FROM fno_option_chain_cache
-                WHERE symbol = ? AND fetched_at <= ?
-                ORDER BY fetched_at DESC LIMIT 1
-            """, (symbol, timestamp))
-            fno_row = cursor.fetchone()
+            # GROUP E: F&O Context (Normalized dual freshness bounds + non-UNAVAILABLE filter)
+            from app.analytics.fno_engine import normalize_ist_ts
+            dec_ts_norm = normalize_ist_ts(ts_clean) or normalize_ist_ts(timestamp) or f"{dt_str} 23:59:59"
+            if ts_dt is not None:
+                is_swing_ctx = str(candidate.get("strategy") or candidate.get("trade_type") or "").upper() == "SWING"
+                min_fresh_dt = ts_dt - (timedelta(hours=24) if is_swing_ctx else timedelta(minutes=45))
+                min_fresh_ts = min_fresh_dt.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                min_fresh_ts = f"{dt_str} 00:00:00"
+
+            fno_tbl_exists = cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_option_chain_cache'"
+            ).fetchone()
+            fno_row = None
+            if fno_tbl_exists:
+                fno_cols = {c[1] for c in cursor.execute("PRAGMA table_info(fno_option_chain_cache)").fetchall()}
+                fresh_sql = (
+                    "AND COALESCE(freshness_state, 'FRESH') NOT IN ('UNAVAILABLE', 'STALE')"
+                    if "freshness_state" in fno_cols else ""
+                )
+                ts_norm_sql = "REPLACE(substr(fetched_at, 1, 19), 'T', ' ')"
+                cursor.execute(f"""
+                    SELECT pcr, bias, spot_price, max_pain, call_walls, put_walls
+                    FROM fno_option_chain_cache
+                    WHERE symbol = ?
+                      AND pcr IS NOT NULL
+                      {fresh_sql}
+                      AND {ts_norm_sql} >= ?
+                      AND {ts_norm_sql} <= ?
+                    ORDER BY {ts_norm_sql} DESC LIMIT 1
+                """, (symbol, min_fresh_ts, dec_ts_norm))
+                fno_row = cursor.fetchone()
 
             if fno_row and fno_row[0] is not None:
                 features["fno_available"] = 1.0

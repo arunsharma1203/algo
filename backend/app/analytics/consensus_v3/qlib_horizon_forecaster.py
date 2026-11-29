@@ -19,13 +19,14 @@ import os
 import sqlite3
 import statistics
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.analytics.consensus_v3.baseline_engine import load_fno_eligible_set, resolve_fno_sector
 from app.analytics.consensus_v3.math_and_costs import (
     cs_zscore,
     fit_ols_1d,
+    is_complete_nse_15m_session,
     sha256_json,
     solve_ridge,
 )
@@ -91,6 +92,8 @@ class QlibHorizonForecaster:
         os.makedirs(self.model_dir, exist_ok=True)
         self._book1_artifact: Optional[Dict[str, Any]] = None
         self._book2_artifact: Optional[Dict[str, Any]] = None
+        self._historical_b1_cache: Dict[str, Dict[str, Any]] = {}
+        self._historical_b2_cache: Dict[str, Dict[str, Any]] = {}
 
     def _book1_path(self) -> str:
         return os.path.join(self.model_dir, "qlib_book1_20d_manifest.json")
@@ -98,33 +101,90 @@ class QlibHorizonForecaster:
     def _book2_path(self) -> str:
         return os.path.join(self.model_dir, "qlib_book2_15m_manifest.json")
 
-    def ensure_models_ready(self, conn: sqlite3.Connection, max_train_date: Optional[str] = None) -> Dict[str, Any]:
-        """Loads cached v3 Qlib manifests or fits causally from SQLite `<= max_train_date`."""
+    @staticmethod
+    def _prev_trading_day(conn: sqlite3.Connection, eval_day: str, timeframe: str = "15m") -> str:
+        tf_sql = "timeframe IN ('1d', '15m')" if timeframe == "1d" else "timeframe = ?"
+        params: Tuple = (eval_day,) if timeframe == "1d" else (timeframe, eval_day)
+        row = conn.execute(
+            f"SELECT MAX(substr(date,1,10)) FROM ohlcv WHERE {tf_sql} AND substr(date,1,10) < ?",
+            params,
+        ).fetchone()
+        if row and row[0]:
+            return str(row[0])[:10]
+        try:
+            return (datetime.strptime(eval_day[:10], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+        except Exception:
+            return eval_day[:10]
+
+    @staticmethod
+    def _next_day_after_cutoff(cutoff: str) -> str:
+        try:
+            return (datetime.strptime(str(cutoff)[:10], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        except Exception:
+            return "9999-12-31"
+
+    def ensure_models_ready(
+        self,
+        conn: sqlite3.Connection,
+        max_train_date: Optional[str] = None,
+        as_of_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Loads cached v3 Qlib manifests or fits causally from SQLite `<= max_train_date`.
+        When `as_of_date` is supplied (historical replay) and falls on/before the loaded
+        manifest's `max_train_date` (or `valid_oos_from_date`), fits/caches an isolated
+        in-memory causal model strictly `< as_of_date` without overwriting disk manifests.
+        """
         b1_p = self._book1_path()
         b2_p = self._book2_path()
 
-        if max_train_date is None and self._book1_artifact and self._book2_artifact:
-            return {"book1": self._book1_artifact, "book2": self._book2_artifact}
+        if max_train_date is None and not (self._book1_artifact and self._book2_artifact):
+            if os.path.exists(b1_p) and os.path.exists(b2_p):
+                try:
+                    with open(b1_p, "r", encoding="utf-8") as f1, open(b2_p, "r", encoding="utf-8") as f2:
+                        self._book1_artifact = json.load(f1)
+                        self._book2_artifact = json.load(f2)
+                except Exception:
+                    pass
 
-        if max_train_date is None and os.path.exists(b1_p) and os.path.exists(b2_p):
-            try:
-                with open(b1_p, "r", encoding="utf-8") as f1, open(b2_p, "r", encoding="utf-8") as f2:
-                    self._book1_artifact = json.load(f1)
-                    self._book2_artifact = json.load(f2)
-                return {"book1": self._book1_artifact, "book2": self._book2_artifact}
-            except Exception:
-                pass
+        if max_train_date is not None:
+            return {
+                "book1": self.fit_book1_20d_causal(conn, max_train_date=max_train_date),
+                "book2": self.fit_book2_15m_causal(conn, max_train_date=max_train_date),
+            }
 
-        b1 = self.fit_book1_20d_causal(conn, max_train_date=max_train_date)
-        b2 = self.fit_book2_15m_causal(conn, max_train_date=max_train_date)
-        if max_train_date is None:
+        if not (self._book1_artifact and self._book2_artifact):
+            b1 = self.fit_book1_20d_causal(conn, max_train_date=None)
+            b2 = self.fit_book2_15m_causal(conn, max_train_date=None)
             self._book1_artifact = b1
             self._book2_artifact = b2
             with open(b1_p, "w", encoding="utf-8") as f1:
                 json.dump(b1, f1, indent=2)
             with open(b2_p, "w", encoding="utf-8") as f2:
                 json.dump(b2, f2, indent=2)
-        return {"book1": b1, "book2": b2}
+
+        b1_art = self._book1_artifact
+        b2_art = self._book2_artifact
+
+        if as_of_date:
+            eval_day = str(as_of_date).strip()[:10]
+            b1_cut = str(b1_art.get("max_train_date") or "")[:10]
+            b1_oos = str(b1_art.get("valid_oos_from_date") or "")[:10]
+            if (b1_cut and eval_day <= b1_cut) or (b1_oos and eval_day < b1_oos):
+                c1 = self._prev_trading_day(conn, eval_day, timeframe="1d")
+                if c1 not in self._historical_b1_cache:
+                    self._historical_b1_cache[c1] = self.fit_book1_20d_causal(conn, max_train_date=c1)
+                b1_art = self._historical_b1_cache[c1]
+
+            b2_cut = str(b2_art.get("max_train_date") or "")[:10]
+            b2_oos = str(b2_art.get("valid_oos_from_date") or "")[:10]
+            if (b2_cut and eval_day <= b2_cut) or (b2_oos and eval_day < b2_oos):
+                c2 = self._prev_trading_day(conn, eval_day, timeframe="15m")
+                if c2 not in self._historical_b2_cache:
+                    self._historical_b2_cache[c2] = self.fit_book2_15m_causal(conn, max_train_date=c2)
+                b2_art = self._historical_b2_cache[c2]
+
+        return {"book1": b1_art, "book2": b2_art}
 
     def fit_book1_20d_causal(
         self,
@@ -133,37 +193,53 @@ class QlibHorizonForecaster:
         l2_penalty: float = 3000.0,
     ) -> Dict[str, Any]:
         """
-        Fits Book 1 `20`-day residual return forecaster strictly with `label_end_date < cutoff_date`
+        Fits Book 1 `20`-day residual return forecaster strictly with `label_end_date <= cutoff_date`
         (zero forward leakage across the 20-trading-day label horizon!), using a chronological
         80% Inner-Train -> 22-Trading-Day Embargo -> 20% Held-Out Validation split for Bayesian-shrunk
         OLS calibration and final Ridge fit across all horizon-purged pre-cutoff samples.
         """
         fno_set = load_fno_eligible_set(conn)
         cutoff = max_train_date or "2026-09-23"
+        ohlcv_cols = {r[1] for r in conn.execute("PRAGMA table_info(ohlcv)").fetchall()}
+        src_sel = ", source" if "source" in ohlcv_cols else ", '' AS source"
+
         raw_1d: Dict[str, Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
-        for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(
-            "SELECT ticker, date, open, high, low, close, volume FROM ohlcv "
-            "WHERE timeframe='1d' AND date >= '2018-01-01' AND date <= ? ORDER BY ticker, date ASC",
-            (f"{cutoff} 23:59:59",),
+        rollup_1d_days = set()
+        for sym, dt_s, bo, bh, bl, bc, bv, src in conn.execute(
+            f"SELECT ticker, date, open, high, low, close, volume{src_sel} FROM ohlcv "
+            "WHERE timeframe='1d' AND date >= '2018-01-01' AND substr(date,1,10) <= ? ORDER BY ticker, date ASC",
+            (cutoff,),
         ):
             d_s = str(dt_s)[:10]
             if d_s < "1990-01-01":
                 continue
             if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
                 raw_1d[sym][d_s] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
+                if str(src or "") == "upstox_15m_eod_rollup":
+                    rollup_1d_days.add((sym, d_s))
 
-        # Stitch any completed post-2026-09-24 15m sessions <= cutoff if not already in 1d
-        if cutoff >= "2026-09-24":
-            by_td_stitch: Dict[Tuple[str, str], List[Tuple[float, float, float, float, float]]] = defaultdict(list)
+        # Validate rollup rows against 15m sessions & stitch missing post-2026-09-24 15m sessions <= cutoff
+        q15_start = min("2026-09-24", min((d for _, d in rollup_1d_days), default="2026-09-24"))
+        if cutoff >= q15_start:
+            by_td_stitch: Dict[Tuple[str, str], Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
             for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(
                 "SELECT ticker, date, open, high, low, close, volume FROM ohlcv "
-                "WHERE timeframe='15m' AND date >= '2026-09-24' AND substr(date,1,10) <= ? ORDER BY ticker, date ASC",
-                (cutoff,),
+                "WHERE timeframe='15m' AND date >= ? AND substr(date,1,10) <= ? "
+                "AND substr(date,12,5) >= '09:15' AND substr(date,12,5) <= '15:15' ORDER BY ticker, date ASC",
+                (q15_start, cutoff),
             ):
                 if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
-                    by_td_stitch[(sym, str(dt_s)[:10])].append((float(bo), float(bh), float(bl), float(bc), float(bv or 0.0)))
-            for (sym, d_s), bls in by_td_stitch.items():
-                if d_s not in raw_1d[sym] and len(bls) >= 15:
+                    s_str = str(dt_s)
+                    by_td_stitch[(sym, s_str[:10])][s_str[11:16]] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
+            for sym, d_s in list(rollup_1d_days):
+                if not is_complete_nse_15m_session(sorted(by_td_stitch.get((sym, d_s), {}).keys())):
+                    raw_1d[sym].pop(d_s, None)
+            for (sym, d_s), slot_map in by_td_stitch.items():
+                if d_s < "2026-09-24":
+                    continue
+                hms_sorted = sorted(slot_map.keys())
+                if d_s not in raw_1d[sym] and is_complete_nse_15m_session(hms_sorted):
+                    bls = [slot_map[hm] for hm in hms_sorted]
                     raw_1d[sym][d_s] = (
                         bls[0][0],
                         max(x[1] for x in bls),
@@ -299,6 +375,7 @@ class QlibHorizonForecaster:
             "train_date_range": [vdays[tr_dis[0]], vdays[tr_dis[-1]]] if tr_dis else [],
             "val_date_range": [vdays[val_dis[0]], vdays[val_dis[-1]]] if val_dis else [],
             "max_train_date": cutoff,
+            "valid_oos_from_date": self._next_day_after_cutoff(cutoff),
         }
         core["artifact_sha256"] = sha256_json(core)
         core["trained_at"] = datetime.now().isoformat()
@@ -329,27 +406,31 @@ class QlibHorizonForecaster:
             if (bo == 100.0 and bh == 102.0 and bl == 99.0 and bc == 101.5 and bv == 50000.0) or bo <= 0 or bc <= 0 or bh < bl:
                 continue
             s = str(dt_s)[:19]
-            raw_by_t[sym].append((s[:10], s[11:16], bo, bh, bl, bc, bv))
+            hm_s = s[11:16]
+            if hm_s < "09:15" or hm_s > "15:15":
+                continue
+            raw_by_t[sym].append((s[:10], hm_s, bo, bh, bl, bc, bv))
 
         bars_td: Dict[Tuple[str, str], List[Tuple[str, float, float, float, float, float]]] = {}
         day_tc: Dict[str, int] = defaultdict(int)
         for sym, rows in raw_by_t.items():
             prev_c = None
-            by_d: Dict[str, List[Tuple[str, float, float, float, float, float]]] = defaultdict(list)
+            by_d: Dict[str, Dict[str, Tuple[str, float, float, float, float, float]]] = defaultdict(dict)
             for d_s, hm, bo, bh, bl, bc, bv in rows:
                 if prev_c is not None:
                     lim = 0.25 if not by_d[d_s] else 0.18
                     if not ((1.0 - lim) * prev_c <= bo <= (1.0 + lim) * prev_c and (1.0 - lim) * prev_c <= bc <= (1.0 + lim) * prev_c):
                         continue
                 prev_c = bc
-                by_d[d_s].append((hm, bo, bh, bl, bc, bv))
-            for d_s, bls in by_d.items():
-                if len(bls) >= 15:
-                    bars_td[(sym, d_s)] = bls
+                by_d[d_s][hm] = (hm, bo, bh, bl, bc, bv)
+            for d_s, slot_map in by_d.items():
+                hms_sorted = sorted(slot_map.keys())
+                if is_complete_nse_15m_session(hms_sorted):
+                    bars_td[(sym, d_s)] = [slot_map[hm] for hm in hms_sorted]
                     day_tc[d_s] += 1
 
         # Embargo last session when fitting general model so current live session is strictly OOS!
-        vdays = sorted(d for d, c in day_tc.items() if c >= 80)
+        vdays = sorted(d for d, c in day_tc.items() if c >= 60)
         if max_train_date is None and len(vdays) > 20:
             vdays = vdays[:-1]
 
@@ -511,6 +592,7 @@ class QlibHorizonForecaster:
             "val_samples": len(X_val),
             "train_samples": len(X_all),
             "max_train_date": vdays[-1] if vdays else (max_train_date or ""),
+            "valid_oos_from_date": self._next_day_after_cutoff(vdays[-1] if vdays else (max_train_date or "1970-01-01")),
         }
         core["artifact_sha256"] = sha256_json(core)
         core["trained_at"] = datetime.now().isoformat()

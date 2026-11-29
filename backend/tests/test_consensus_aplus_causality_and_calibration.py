@@ -490,9 +490,10 @@ class TestConsensusAPlusCausalityAndCalibration(unittest.TestCase):
         # 4. consensus_scanner.run_consensus_scan: qlib_solo score, INTRADAY SELL F&O block & L5/F&O telemetry
         c_db = sqlite3.connect(self.db_path)
         c_db.execute("CREATE TABLE IF NOT EXISTS fno_universe_cache (symbol TEXT PRIMARY KEY);")
-        c_db.execute("CREATE TABLE IF NOT EXISTS fno_option_chain_cache (symbol TEXT PRIMARY KEY, pcr REAL, bias TEXT, buildup TEXT, max_pain REAL);")
+        c_db.execute("CREATE TABLE IF NOT EXISTS fno_option_chain_cache (symbol TEXT PRIMARY KEY, pcr REAL, bias TEXT, buildup TEXT, max_pain REAL, fetched_at TEXT, freshness_state TEXT);")
         c_db.execute("INSERT OR REPLACE INTO fno_universe_cache VALUES ('RELIANCE');")
-        c_db.execute("INSERT OR REPLACE INTO fno_option_chain_cache VALUES ('RELIANCE', 1.35, 'BULLISH', 'LONG BUILDUP', 2500.0);")
+        now_fno_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        c_db.execute("INSERT OR REPLACE INTO fno_option_chain_cache VALUES ('RELIANCE', 1.35, 'BULLISH', 'LONG BUILDUP', 2500.0, ?, 'FRESH');", (now_fno_s,))
         c_db.commit()
         c_db.close()
 

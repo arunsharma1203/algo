@@ -60,8 +60,11 @@ class TestConsensusTracker(unittest.TestCase):
         self.assertIsNotNone(row)
         conn.close()
 
-        from datetime import datetime
-        today = datetime.now().strftime("%Y-%m-%d")
+        from datetime import datetime, timedelta
+        d_cur = datetime.now()
+        while d_cur.weekday() >= 5:
+            d_cur -= timedelta(days=1)
+        today = d_cur.strftime("%Y-%m-%d")
         trade_data = {
             "ticker": "RELIANCE.NS",
             "symbol": "RELIANCE",
@@ -125,8 +128,11 @@ class TestConsensusTracker(unittest.TestCase):
 
     def test_04_reconciliation_target_met(self):
         """Verify trade closes with TARGET MET when high reaches target."""
-        from datetime import datetime
-        today = datetime.now().strftime("%Y-%m-%d")
+        from datetime import datetime, timedelta
+        d_cur = datetime.now()
+        while d_cur.weekday() >= 5:
+            d_cur -= timedelta(days=1)
+        today = d_cur.strftime("%Y-%m-%d")
         trade_data = {
             "ticker": "INFY.NS",
             "direction": "BUY",
@@ -152,18 +158,24 @@ class TestConsensusTracker(unittest.TestCase):
 
         conn = sqlite3.connect(self.db_path)
         cur = conn.cursor()
-        cur.execute("SELECT status, outcome, profit_pct, exit_price FROM consensus_trade_history WHERE ticker='INFY.NS'")
+        cur.execute("SELECT status, outcome, profit_pct, gross_profit_pct, net_profit_pct, cost_bps, exit_price FROM consensus_trade_history WHERE ticker='INFY.NS'")
         row = cur.fetchone()
         self.assertEqual(row[0], "CLOSED")
         self.assertEqual(row[1], "TARGET MET")
-        self.assertEqual(row[2], 4.0) # (1040 - 1000) / 1000 * 100%
-        self.assertEqual(row[3], 1040.0)
+        self.assertAlmostEqual(row[3], 4.0, places=2)
+        self.assertAlmostEqual(row[2], round(row[4], 2), places=2)
+        self.assertLess(row[2], row[3])
+        self.assertGreater(row[5], 10.0)
+        self.assertEqual(row[6], 1040.0)
         conn.close()
 
     def test_05_reconciliation_sl_hit(self):
         """Verify trade closes with SL HIT when low breaches stop loss."""
-        from datetime import datetime
-        today = datetime.now().strftime("%Y-%m-%d")
+        from datetime import datetime, timedelta
+        d_cur = datetime.now()
+        while d_cur.weekday() >= 5:
+            d_cur -= timedelta(days=1)
+        today = d_cur.strftime("%Y-%m-%d")
         trade_data = {
             "ticker": "SBIN.NS",
             "direction": "BUY",
@@ -189,12 +201,14 @@ class TestConsensusTracker(unittest.TestCase):
 
         conn = sqlite3.connect(self.db_path)
         cur = conn.cursor()
-        cur.execute("SELECT status, outcome, profit_pct, exit_price FROM consensus_trade_history WHERE ticker='SBIN.NS'")
+        cur.execute("SELECT status, outcome, profit_pct, gross_profit_pct, net_profit_pct, exit_price FROM consensus_trade_history WHERE ticker='SBIN.NS'")
         row = cur.fetchone()
         self.assertEqual(row[0], "CLOSED")
         self.assertEqual(row[1], "SL HIT")
-        self.assertEqual(row[2], -2.5) # (780 - 800) / 800 * 100%
-        self.assertEqual(row[3], 780.0)
+        self.assertAlmostEqual(row[3], -2.5, places=2)
+        self.assertAlmostEqual(row[2], round(row[4], 2), places=2)
+        self.assertLess(row[2], row[3])
+        self.assertEqual(row[5], 780.0)
         conn.close()
 
     def test_06_performance_stats_aggregation(self):
@@ -218,9 +232,12 @@ class TestConsensusTracker(unittest.TestCase):
         self.assertEqual(stats["win_rate"], 50.0)
         self.assertEqual(stats["target_hits"], 1)
         self.assertEqual(stats["sl_hits"], 1)
-        self.assertEqual(stats["total_profit_pct"], 2.0)
+        self.assertTrue(stats["cost_aware_net"])
+        self.assertAlmostEqual(stats["total_gross_profit_pct"], 2.0, places=2)
+        self.assertLess(stats["total_profit_pct"], 2.0)
+        self.assertGreater(stats["total_cost_drag_pct"], 0.1)
         self.assertEqual(len(stats["cumulative_series"]), 2)
-        self.assertEqual(stats["cumulative_series"][-1]["cum_pnl"], 2.0)
+        self.assertAlmostEqual(stats["cumulative_series"][-1]["cum_pnl"], stats["total_profit_pct"], places=2)
 
     @patch("app.analytics.consensus_tracker.send_telegram_message")
     def test_07_dispatch_telegram_alert_with_finbert(self, mock_telegram):
@@ -251,8 +268,11 @@ class TestConsensusTracker(unittest.TestCase):
 
     def test_08_reconciliation_with_live_quote_merge(self):
         """Verify trade closes with TARGET MET when live LTP exceeds target even if candle high is below target."""
-        from datetime import datetime
-        today = datetime.now().strftime("%Y-%m-%d")
+        from datetime import datetime, timedelta
+        d_cur = datetime.now()
+        while d_cur.weekday() >= 5:
+            d_cur -= timedelta(days=1)
+        today = d_cur.strftime("%Y-%m-%d")
         trade_data = {
             "ticker": "SUNTV.NS",
             "direction": "BUY",

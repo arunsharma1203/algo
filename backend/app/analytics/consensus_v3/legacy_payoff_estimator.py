@@ -16,13 +16,14 @@ import os
 import sqlite3
 import statistics
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.analytics.consensus_v3.baseline_engine import load_fno_eligible_set, resolve_fno_sector
 from app.analytics.consensus_v3.math_and_costs import (
     RegularizedBoostedStumpPAV,
     compute_nse_mis_charges,
+    is_complete_nse_15m_session,
     round_nse_eq_tick,
     sha256_json,
 )
@@ -112,28 +113,65 @@ class LegacyPayoffEstimator:
         self.model_dir = model_dir or MODEL_DIR_V3
         os.makedirs(self.model_dir, exist_ok=True)
         self._book2_artifact: Optional[Dict[str, Any]] = None
+        self._historical_b2_cache: Dict[str, Dict[str, Any]] = {}
 
     def _book2_path(self) -> str:
         return os.path.join(self.model_dir, "legacy_book2_15m_independent_manifest.json")
 
-    def ensure_ready(self, conn: sqlite3.Connection, max_train_date: Optional[str] = None) -> Dict[str, Any]:
+    @staticmethod
+    def _prev_trading_day(conn: sqlite3.Connection, eval_day: str) -> str:
+        row = conn.execute(
+            "SELECT MAX(substr(date,1,10)) FROM ohlcv WHERE timeframe = '15m' AND substr(date,1,10) < ?",
+            (eval_day,),
+        ).fetchone()
+        if row and row[0]:
+            return str(row[0])[:10]
+        try:
+            return (datetime.strptime(eval_day[:10], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+        except Exception:
+            return eval_day[:10]
+
+    @staticmethod
+    def _next_day_after_cutoff(cutoff: str) -> str:
+        try:
+            return (datetime.strptime(str(cutoff)[:10], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        except Exception:
+            return "9999-12-31"
+
+    def ensure_ready(
+        self,
+        conn: sqlite3.Connection,
+        max_train_date: Optional[str] = None,
+        as_of_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
         p = self._book2_path()
-        if max_train_date is None and self._book2_artifact:
-            return self._book2_artifact
-        if max_train_date is None and os.path.exists(p):
+        if max_train_date is not None:
+            return self.fit_book2_independent_causal(conn, max_train_date=max_train_date)
+
+        if not self._book2_artifact and os.path.exists(p):
             try:
                 with open(p, "r", encoding="utf-8") as f:
                     self._book2_artifact = json.load(f)
-                return self._book2_artifact
             except Exception:
                 pass
 
-        art = self.fit_book2_independent_causal(conn, max_train_date=max_train_date)
-        if max_train_date is None:
+        if not self._book2_artifact:
+            art = self.fit_book2_independent_causal(conn, max_train_date=None)
             self._book2_artifact = art
             with open(p, "w", encoding="utf-8") as f:
                 json.dump(art, f, indent=2)
-        return art
+
+        art_out = self._book2_artifact
+        if as_of_date:
+            eval_day = str(as_of_date).strip()[:10]
+            art_cut = str(art_out.get("max_train_date") or "")[:10]
+            art_oos = str(art_out.get("valid_oos_from_date") or "")[:10]
+            if (art_cut and eval_day <= art_cut) or (art_oos and eval_day < art_oos):
+                c_cut = self._prev_trading_day(conn, eval_day)
+                if c_cut not in self._historical_b2_cache:
+                    self._historical_b2_cache[c_cut] = self.fit_book2_independent_causal(conn, max_train_date=c_cut)
+                art_out = self._historical_b2_cache[c_cut]
+        return art_out
 
     def fit_book2_independent_causal(self, conn: sqlite3.Connection, max_train_date: Optional[str] = None) -> Dict[str, Any]:
         fno_set = load_fno_eligible_set(conn)
@@ -151,26 +189,30 @@ class LegacyPayoffEstimator:
             if (bo == 100.0 and bh == 102.0 and bl == 99.0 and bc == 101.5 and bv == 50000.0) or bo <= 0 or bc <= 0 or bh < bl:
                 continue
             s = str(dt_s)[:19]
-            raw_by_t[sym].append((s[:10], s[11:16], bo, bh, bl, bc, bv))
+            hm_s = s[11:16]
+            if hm_s < "09:15" or hm_s > "15:15":
+                continue
+            raw_by_t[sym].append((s[:10], hm_s, bo, bh, bl, bc, bv))
 
         bars_td: Dict[Tuple[str, str], List[Tuple[str, float, float, float, float, float]]] = {}
         day_tc: Dict[str, int] = defaultdict(int)
         for sym, rows in raw_by_t.items():
             prev_c = None
-            by_d: Dict[str, List[Tuple[str, float, float, float, float, float]]] = defaultdict(list)
+            by_d: Dict[str, Dict[str, Tuple[str, float, float, float, float, float]]] = defaultdict(dict)
             for d_s, hm, bo, bh, bl, bc, bv in rows:
                 if prev_c is not None:
                     lim = 0.25 if not by_d[d_s] else 0.18
                     if not ((1.0 - lim) * prev_c <= bo <= (1.0 + lim) * prev_c and (1.0 - lim) * prev_c <= bc <= (1.0 + lim) * prev_c):
                         continue
                 prev_c = bc
-                by_d[d_s].append((hm, bo, bh, bl, bc, bv))
-            for d_s, bls in by_d.items():
-                if len(bls) >= 15:
-                    bars_td[(sym, d_s)] = bls
+                by_d[d_s][hm] = (hm, bo, bh, bl, bc, bv)
+            for d_s, slot_map in by_d.items():
+                hms_sorted = sorted(slot_map.keys())
+                if is_complete_nse_15m_session(hms_sorted):
+                    bars_td[(sym, d_s)] = [slot_map[hm] for hm in hms_sorted]
                     day_tc[d_s] += 1
 
-        vdays = sorted(d for d, c in day_tc.items() if c >= 80)
+        vdays = sorted(d for d, c in day_tc.items() if c >= 60)
         if max_train_date is None and len(vdays) > 20:
             vdays = vdays[:-1]
 
@@ -322,6 +364,7 @@ class LegacyPayoffEstimator:
             "train_samples": len(tr_rows),
             "val_samples": len(val_rows),
             "max_train_date": vdays[-1] if vdays else (max_train_date or ""),
+            "valid_oos_from_date": self._next_day_after_cutoff(vdays[-1] if vdays else (max_train_date or "1970-01-01")),
             "classifier": clf.to_dict(),
         }
         core["artifact_sha256"] = sha256_json(core)

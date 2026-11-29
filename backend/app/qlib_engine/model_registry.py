@@ -560,10 +560,11 @@ class QlibModelRegistry:
         return manifest
 
     @classmethod
-    def load_active_model(cls, strategy: str) -> Tuple[Any, Dict[str, Any]]:
+    def load_active_model(cls, strategy: str, as_of_date: Optional[str] = None) -> Tuple[Any, Dict[str, Any]]:
         """
-        Loads the active Qlib model for a strategy, verifying byte-for-byte SHA-256 integrity.
-        Raises QlibModelIntegrityError if model is missing or hash check fails.
+        Loads the active Qlib model for a strategy, verifying byte-for-byte SHA-256 integrity
+        and optional historical replay cutoff (`as_of_date > manifest cutoff`).
+        Raises QlibModelIntegrityError if model is missing, corrupt, or fails historical cutoff gate.
         """
         strat_dir = cls.get_strategy_dir(strategy)
         active_artifact = os.path.join(strat_dir, "active_model.pkl")
@@ -577,6 +578,26 @@ class QlibModelRegistry:
 
         with open(active_manifest, "r") as fp:
             manifest = json.load(fp)
+
+        if as_of_date:
+            eval_day = str(as_of_date).strip()[:10]
+            cutoff_candidates = [
+                str(manifest.get(k) or "").strip()[:10]
+                for k in ("oos_end", "valid_end", "train_end", "created_at", "trained_at")
+                if manifest.get(k)
+            ]
+            # Validate strict causality against training/validation/OOS boundary recorded on the manifest
+            train_valid_cuts = [
+                str(manifest.get(k) or "").strip()[:10]
+                for k in ("oos_end", "valid_end", "train_end")
+                if manifest.get(k)
+            ]
+            eff_cutoff = max(train_valid_cuts) if train_valid_cuts else (max(cutoff_candidates) if cutoff_candidates else "")
+            if eff_cutoff and eval_day <= eff_cutoff:
+                raise QlibModelIntegrityError(
+                    f"HISTORICAL_MODEL_CUTOFF_VIOLATION: active {strategy} manifest ({manifest.get('model_id')}) "
+                    f"spans through {eff_cutoff} and cannot causally score historical date {eval_day}."
+                )
 
         expected_sha = manifest.get("artifact_sha256")
         # Verify SHA256

@@ -162,8 +162,12 @@ class ProbabilityCalibrator:
             cursor = conn.cursor()
             cols = [c[1] for c in cursor.execute("PRAGMA table_info(ml_trade_history)").fetchall()]
             engine_clause = "AND (engine = 'LEGACY' OR engine IS NULL)" if 'engine' in cols else ""
+            tt_sel = "trade_type" if "trade_type" in cols else "'INTRADAY' AS trade_type"
+            en_sel = "entry" if "entry" in cols else "NULL AS entry"
+            ex_sel = "exit_price" if "exit_price" in cols else "NULL AS exit_price"
+            dir_sel = "direction" if "direction" in cols else "'BUY' AS direction"
             df = pd.read_sql_query(f"""
-                SELECT confidence, outcome, profit_pct, timestamp
+                SELECT confidence, outcome, profit_pct, timestamp, {tt_sel}, {en_sel}, {ex_sel}, {dir_sel}
                 FROM ml_trade_history
                 WHERE status = 'CLOSED' AND outcome IS NOT NULL AND confidence IS NOT NULL
                   {engine_clause}
@@ -176,7 +180,23 @@ class ProbabilityCalibrator:
                 self.is_fitted = False
                 return False
 
-            df['target'] = ((df['outcome'].isin(['TARGET MET', 'BREAKEVEN HIT'])) | (df['profit_pct'] > 0)).astype(int)
+            from app.analytics.consensus_tracker import ConsensusTracker
+            net_returns = []
+            for _, row in df.iterrows():
+                en_f = float(row.get("entry") or 0.0)
+                ex_f = float(row.get("exit_price") or 0.0)
+                tt_s = str(row.get("trade_type") or "INTRADAY").upper()
+                if en_f > 0.0 and ex_f > 0.0:
+                    _, net_p, _ = ConsensusTracker.compute_trade_net_and_gross_pct(
+                        en_f, ex_f, str(row.get("direction") or "BUY"), tt_s
+                    )
+                else:
+                    cost_floor = 0.32 if tt_s == "SWING" else 0.18
+                    net_p = float(row.get("profit_pct") or 0.0) - cost_floor
+                net_returns.append(net_p)
+
+            df['net_profit_pct'] = net_returns
+            df['target'] = (df['net_profit_pct'] > 0.0).astype(int)
             if len(df['target'].unique()) >= 2:
                 raw_confs = df['confidence'].values
                 if np.nanmax(raw_confs) > 1.0:

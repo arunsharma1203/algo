@@ -189,9 +189,12 @@ class ConsensusLearningEngine:
         conn = sqlite3.connect(get_db_path(), timeout=15.0)
         try:
             cur = conn.cursor()
-            # Fetch trailing closed consensus trades with realized outcomes
-            cur.execute("""
-                SELECT id, outcome, profit_pct, qlib_score, legacy_score
+            # Ensure cost-aware net P&L column availability and read trailing closed trades
+            cth_cols = {c[1] for c in cur.execute("PRAGMA table_info(consensus_trade_history)").fetchall()}
+            net_sel = "net_profit_pct" if "net_profit_pct" in cth_cols else "NULL AS net_profit_pct"
+            cur.execute(f"""
+                SELECT id, outcome, profit_pct, qlib_score, legacy_score,
+                       entry_price, exit_price, direction, {net_sel}
                 FROM consensus_trade_history
                 WHERE strategy = ? AND status = 'CLOSED' AND outcome IS NOT NULL AND outcome != ''
                 ORDER BY id DESC LIMIT ?
@@ -222,15 +225,26 @@ class ConsensusLearningEngine:
                     "cusum_status": "NORMAL"
                 }
 
-            # Evaluate per-engine Brier loss over the sample window
+            # Evaluate per-engine Brier loss over the sample window strictly net of costs
             qlib_losses = []
             legacy_losses = []
             residuals = []
 
+            from app.analytics.consensus_tracker import ConsensusTracker
             for row in rows:
-                tid, outcome, pnl, q_score_raw, l_score_raw = row
-                # Ground truth: 1 for profit/target, 0 for loss/stop
-                y = 1.0 if outcome in ("TARGET MET", "TARGET_HIT", "TP1 HIT", "TP2 HIT") or (pnl and float(pnl) > 0.0) else 0.0
+                tid, outcome, pnl, q_score_raw, l_score_raw, en_p, ex_p, d_dir, net_p_col = row
+                if net_p_col is not None:
+                    net_pnl = float(net_p_col)
+                elif en_p and ex_p and float(en_p) > 0.0 and float(ex_p) > 0.0:
+                    _, net_pnl, _ = ConsensusTracker.compute_trade_net_and_gross_pct(
+                        float(en_p), float(ex_p), str(d_dir or "BUY"), strat_upper
+                    )
+                else:
+                    # Conservative statutory + slippage floor when legacy row only holds gross profit_pct
+                    net_pnl = float(pnl or 0.0) - (0.32 if strat_upper == "SWING" else 0.18)
+
+                # Ground truth: strictly net-profitable after costs (`net_pnl > 0.0`), never gross/label overrides
+                y = 1.0 if net_pnl > 0.0 else 0.0
 
                 # Normalize engine predictions to probabilities in [0.01, 0.99]
                 q_p = float(q_score_raw or 50.0)

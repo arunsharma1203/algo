@@ -17,10 +17,12 @@ import os
 import sqlite3
 import statistics
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.analytics.consensus_v3 import resolve_v3_db_path as get_db_path
+from app.analytics.consensus_v3.math_and_costs import is_complete_nse_15m_session
+from app.analytics.fno_engine import normalize_ist_ts
 
 _INSTRUMENT_KEY_CACHE: Optional[Dict[str, str]] = None
 
@@ -234,48 +236,86 @@ class BaselineEngine:
         fno_set = load_fno_eligible_set(conn)
         ikey_map = load_nse_eq_instrument_map()
 
-        date_clause_1d = "AND date <= ?" if as_of_date else ""
-        params_1d: Tuple = (f"{as_of_date} 23:59:59",) if as_of_date else ()
         now_ist = datetime.now()
         today_live_str = now_ist.strftime("%Y-%m-%d")
         hm_live = now_ist.strftime("%H:%M")
 
+        raw_as_of = str(as_of_date).strip().replace("T", " ") if as_of_date else ""
+        if raw_as_of:
+            eval_cap_day = raw_as_of[:10]
+            if len(raw_as_of) >= 16:
+                eval_hm = raw_as_of[11:16]
+            else:
+                eval_hm = hm_live if eval_cap_day == today_live_str else "15:45"
+        else:
+            eval_cap_day = today_live_str
+            eval_hm = hm_live
+
+        pre_close_day = bool(eval_hm < "15:35")
+        date_op_1d = "<" if pre_close_day else "<="
+
+        ohlcv_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(ohlcv)").fetchall()
+        }
+        has_source_col = "source" in ohlcv_cols
+        src_sel = ", source" if has_source_col else ", '' AS source"
+
         raw_1d: Dict[str, Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
+        rollup_1d_days: Set[Tuple[str, str]] = set()
         q1 = f"""
-            SELECT ticker, date, open, high, low, close, volume
+            SELECT ticker, date, open, high, low, close, volume{src_sel}
             FROM ohlcv
-            WHERE timeframe='1d' AND date >= '2023-01-01' {date_clause_1d}
+            WHERE timeframe='1d' AND date >= '2023-01-01' AND substr(date,1,10) {date_op_1d} ?
             ORDER BY ticker, date ASC
         """
-        for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(q1, params_1d):
+        for sym, dt_s, bo, bh, bl, bc, bv, src in conn.execute(q1, (eval_cap_day,)):
             d_s = str(dt_s)[:10]
             if d_s < "1990-01-01":
                 continue
-            if d_s == today_live_str and hm_live < "15:30":
+            if d_s == today_live_str and hm_live < "15:35":
                 continue
             if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
                 raw_1d[sym][d_s] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
+                if str(src or "") == "upstox_15m_eod_rollup":
+                    rollup_1d_days.add((sym, d_s))
 
-        # Stitch any missing completed 15m sessions >= 2026-09-24 strictly <= as_of_date
-        if as_of_date is None or as_of_date >= "2026-09-24":
+        # Validate/stitch complete 15m sessions strictly respecting completed-day cutoff and valid pre-09-24 rollups
+        q15_start = min("2026-09-24", min((d for _, d in rollup_1d_days), default="2026-09-24"))
+        if eval_cap_day >= q15_start:
             q15 = f"""
                 SELECT ticker, date, open, high, low, close, volume
                 FROM ohlcv
-                WHERE timeframe='15m' AND date >= '2026-09-24' {date_clause_1d}
+                WHERE timeframe='15m'
+                  AND date >= ?
+                  AND substr(date, 1, 10) {date_op_1d} ?
+                  AND substr(date, 12, 5) >= '09:15'
+                  AND substr(date, 12, 5) <= '15:15'
                 ORDER BY ticker, date ASC
             """
-            by_td: Dict[Tuple[str, str], List[Tuple[float, float, float, float, float]]] = defaultdict(list)
-            for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(q15, params_1d):
+            by_td: Dict[Tuple[str, str], Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
+            for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(q15, (q15_start, eval_cap_day)):
                 if sym in fno_set and float(bo) > 0 and float(bc) > 0 and float(bh) >= float(bl):
-                    by_td[(sym, str(dt_s)[:10])].append((float(bo), float(bh), float(bl), float(bc), float(bv or 0.0)))
-            for (sym, d_s), bls in by_td.items():
-                # Never stitch an active intraday session before 15:30 IST market close into 1d bars
-                if d_s == today_live_str and hm_live < "15:30":
+                    s_str = str(dt_s)
+                    d_s = s_str[:10]
+                    hm = s_str[11:16]
+                    by_td[(sym, d_s)][hm] = (float(bo), float(bh), float(bl), float(bc), float(bv or 0.0))
+
+            # Defense-in-depth: drop any legacy un-purged incomplete rollup rows when 15m slots are partial
+            for sym, d_s in list(rollup_1d_days):
+                slot_map = by_td.get((sym, d_s), {})
+                if not is_complete_nse_15m_session(sorted(slot_map.keys())):
+                    raw_1d[sym].pop(d_s, None)
+
+            for (sym, d_s), slot_map in by_td.items():
+                if d_s < "2026-09-24":
+                    continue
+                if d_s == today_live_str and hm_live < "15:35":
                     continue
                 if d_s in raw_1d[sym]:
                     continue
-                min_bars_req = 24 if d_s == today_live_str else 15
-                if len(bls) >= min_bars_req:
+                hms_sorted = sorted(slot_map.keys())
+                if is_complete_nse_15m_session(hms_sorted):
+                    bls = [slot_map[hm] for hm in hms_sorted]
                     raw_1d[sym][d_s] = (
                         bls[0][0],
                         max(x[1] for x in bls),
@@ -416,9 +456,28 @@ class BaselineEngine:
         fno_cache_b1: Dict[str, Tuple[Any, Any]] = {}
         try:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_option_chain_cache'").fetchone():
+                fno_cols_b1 = {r[1] for r in conn.execute("PRAGMA table_info(fno_option_chain_cache)").fetchall()}
+                fresh_clause_b1 = (
+                    "AND COALESCE(freshness_state, 'FRESH') NOT IN ('UNAVAILABLE', 'STALE')"
+                    if "freshness_state" in fno_cols_b1 else ""
+                )
+                min_b1_fno_ts = (datetime.strptime(eval_date, "%Y-%m-%d") - timedelta(days=5)).strftime("%Y-%m-%d 00:00:00")
+                max_b1_fno_ts = (
+                    normalize_ist_ts(as_of_date)
+                    if (as_of_date and len(str(as_of_date).strip()) >= 16 and str(as_of_date).strip()[:10] == eval_date)
+                    else f"{eval_date} 23:59:59"
+                ) or f"{eval_date} 23:59:59"
+                ts_norm_b1 = "REPLACE(substr(fetched_at, 1, 19), 'T', ' ')"
                 for rf in conn.execute(
-                    "SELECT symbol, pcr, buildup FROM fno_option_chain_cache WHERE substr(fetched_at,1,10) <= ?",
-                    (eval_date,),
+                    f"""
+                    SELECT symbol, pcr, buildup
+                    FROM fno_option_chain_cache
+                    WHERE pcr IS NOT NULL
+                      {fresh_clause_b1}
+                      AND {ts_norm_b1} >= ?
+                      AND {ts_norm_b1} <= ?
+                    """,
+                    (min_b1_fno_ts, max_b1_fno_ts),
                 ).fetchall():
                     if rf[0]:
                         fno_cache_b1[str(rf[0]).strip().upper()] = (rf[1], rf[2])
@@ -492,6 +551,7 @@ class BaselineEngine:
     def build_book2_15m_snapshot(
         conn: sqlite3.Connection,
         as_of_ts: Optional[str] = None,
+        _session_cache: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Builds strictly point-in-time (`<= as_of_ts`) 15m cross-sectional F&O-181 snapshot for Book 2 Sniffer:
@@ -503,83 +563,320 @@ class BaselineEngine:
         fno_set = load_fno_eligible_set(conn)
         ikey_map = load_nse_eq_instrument_map()
 
-        # Find recent 25 session dates <= as_of_ts
-        ts_clause = "AND date <= ?" if as_of_ts else ""
-        ts_params: Tuple = (as_of_ts,) if as_of_ts else ()
-        recent_dates_rows = conn.execute(
-            f"SELECT DISTINCT substr(date,1,10) as d FROM ohlcv WHERE timeframe='15m' {ts_clause} ORDER BY d DESC LIMIT 25",
-            ts_params,
-        ).fetchall()
-        if len(recent_dates_rows) < 12:
-            return {"as_of_ts": as_of_ts, "bar_hm": None, "items": [], "market_context": {}}
+        now_live = datetime.now()
+        if as_of_ts:
+            norm_decision = normalize_ist_ts(as_of_ts)
+            if not norm_decision:
+                return {"as_of_ts": as_of_ts, "bar_hm": None, "items": [], "market_context": {}}
+            decision_dt = datetime.strptime(norm_decision, "%Y-%m-%d %H:%M:%S")
+        else:
+            decision_dt = now_live
 
-        min_date = recent_dates_rows[-1][0]
-        q15 = f"""
-            SELECT ticker, date, open, high, low, close, volume
-            FROM ohlcv
-            WHERE timeframe='15m' AND date >= ? {ts_clause}
-            ORDER BY ticker, date ASC
-        """
-        q_params: Tuple = (f"{min_date} 00:00:00", as_of_ts) if as_of_ts else (f"{min_date} 00:00:00",)
+        decision_ts_str = decision_dt.strftime("%Y-%m-%d %H:%M:%S")
+        completed_bar_cutoff = (decision_dt - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
 
-        raw_by_t: Dict[str, List[Tuple[str, str, str, float, float, float, float, float]]] = defaultdict(list)
-        for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(q15, q_params):
-            if sym not in fno_set:
-                continue
-            bo, bh, bl, bc, bv = float(bo), float(bh), float(bl), float(bc), float(bv or 0.0)
-            if (bo == 100.0 and bh == 102.0 and bl == 99.0 and bc == 101.5 and bv == 50000.0) or bo <= 0 or bc <= 0 or bh < bl:
-                continue
-            s = str(dt_s)[:19]
-            raw_by_t[sym].append((s, s[:10], s[11:16], bo, bh, bl, bc, bv))
+        sym_prior_summary: Optional[Dict[str, Dict[str, Any]]] = None
+        if _session_cache is not None and as_of_ts is not None:
+            cand_day = completed_bar_cutoff[:10]
+            if _session_cache.get("session_date") != cand_day:
+                lookback_65d_p = (decision_dt - timedelta(days=65)).strftime("%Y-%m-%d 00:00:00")
+                prior_dates_rows = conn.execute(
+                    "SELECT DISTINCT substr(date,1,10) as d FROM ohlcv WHERE timeframe='15m' AND date >= ? AND date < ? ORDER BY d DESC LIMIT 24",
+                    (lookback_65d_p, f"{cand_day} 00:00:00"),
+                ).fetchall()
+                if len(prior_dates_rows) < 11:
+                    prior_dates_rows = conn.execute(
+                        "SELECT DISTINCT substr(date,1,10) as d FROM ohlcv WHERE timeframe='15m' AND date < ? ORDER BY d DESC LIMIT 24",
+                        (f"{cand_day} 00:00:00",),
+                    ).fetchall()
+                prior_ready = False
+                if len(prior_dates_rows) >= 11:
+                    min_p_date = prior_dates_rows[-1][0]
+                    raw_prior_t: Dict[str, List[Tuple[str, str, str, float, float, float, float, float]]] = defaultdict(list)
+                    for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(
+                        "SELECT ticker, date, open, high, low, close, volume FROM ohlcv "
+                        "WHERE timeframe='15m' AND date >= ? AND date < ? ORDER BY ticker, date ASC",
+                        (f"{min_p_date} 00:00:00", f"{cand_day} 00:00:00"),
+                    ):
+                        if sym not in fno_set:
+                            continue
+                        bo, bh, bl, bc, bv = float(bo), float(bh), float(bl), float(bc), float(bv or 0.0)
+                        if (bo == 100.0 and bh == 102.0 and bl == 99.0 and bc == 101.5 and bv == 50000.0) or bo <= 0 or bc <= 0 or bh < bl:
+                            continue
+                        s = str(dt_s)[:19]
+                        hm_s = s[11:16]
+                        if hm_s < "09:15" or hm_s > "15:15":
+                            continue
+                        raw_prior_t[sym].append((s, s[:10], hm_s, bo, bh, bl, bc, bv))
 
-        bars_by_td: Dict[Tuple[str, str], List[Tuple[str, str, float, float, float, float, float]]] = {}
-        day_tc: Dict[str, int] = defaultdict(int)
-        for sym, rows in raw_by_t.items():
-            prev_c = None
-            by_d: Dict[str, List[Tuple[str, str, float, float, float, float, float]]] = defaultdict(list)
-            for s, d_s, hm, bo, bh, bl, bc, bv in rows:
-                if prev_c is not None:
-                    lim = 0.25 if not by_d[d_s] else 0.18
-                    if not ((1.0 - lim) * prev_c <= bo <= (1.0 + lim) * prev_c and (1.0 - lim) * prev_c <= bc <= (1.0 + lim) * prev_c):
+                    prior_bars_by_td: Dict[Tuple[str, str], List[Tuple[str, str, float, float, float, float, float]]] = {}
+                    prior_day_tc: Dict[str, int] = defaultdict(int)
+                    prev_c_before_day: Dict[str, float] = {}
+                    for sym, rows in raw_prior_t.items():
+                        prev_c = None
+                        by_d_p: Dict[str, List[Tuple[str, str, float, float, float, float, float]]] = defaultdict(list)
+                        for s, d_s, hm, bo, bh, bl, bc, bv in rows:
+                            if prev_c is not None:
+                                lim = 0.25 if not by_d_p[d_s] else 0.18
+                                if not ((1.0 - lim) * prev_c <= bo <= (1.0 + lim) * prev_c and (1.0 - lim) * prev_c <= bc <= (1.0 + lim) * prev_c):
+                                    continue
+                            prev_c = bc
+                            by_d_p[d_s].append((s, hm, bo, bh, bl, bc, bv))
+                        if prev_c is not None:
+                            prev_c_before_day[sym] = prev_c
+                        for d_s, blist in by_d_p.items():
+                            prior_bars_by_td[(sym, d_s)] = blist
+                            prior_day_tc[d_s] += 1
+
+                    prior_valid_days = sorted(d for d, c in prior_day_tc.items() if c >= 60)
+                    if len(prior_valid_days) >= 10:
+                        ohlcv_cols_p = {r[1] for r in conn.execute("PRAGMA table_info(ohlcv)").fetchall()}
+                        src_sel_p = ", source" if "source" in ohlcv_cols_p else ", '' AS source"
+                        p1d_by_sym: Dict[str, Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
+                        p1d_day_cnt: Dict[str, int] = defaultdict(int)
+                        for sym, d1_s, bo, bh, bl, bc, bv, src in conn.execute(
+                            f"""
+                            SELECT ticker, substr(date,1,10) as d, open, high, low, close, volume{src_sel_p}
+                            FROM ohlcv
+                            WHERE timeframe='1d' AND date >= ? AND date < ? AND substr(date,1,10) >= ? AND substr(date,1,10) < ?
+                            ORDER BY ticker, date ASC
+                            """,
+                            (min_p_date, f"{cand_day}z", min_p_date, cand_day),
+                        ):
+                            if sym not in fno_set:
+                                continue
+                            bo, bh, bl, bc, bv = float(bo), float(bh), float(bl), float(bc), float(bv or 0.0)
+                            if bo <= 0 or bc <= 0 or bh < bl:
+                                continue
+                            if str(src or "") == "upstox_15m_eod_rollup":
+                                pb_chk = prior_bars_by_td.get((sym, str(d1_s)), [])
+                                if pb_chk and not is_complete_nse_15m_session([x[1] for x in pb_chk]):
+                                    continue
+                            p1d_by_sym[sym][str(d1_s)] = (bo, bh, bl, bc, bv)
+                            p1d_day_cnt[str(d1_s)] += 1
+
+                        cand_pd = sorted(set(prior_valid_days) | set(p1d_day_cnt.keys()))
+                        p_days = [
+                            d for d in cand_pd
+                            if d < cand_day and (
+                                sum(1 for s in fno_set if is_complete_nse_15m_session([x[1] for x in prior_bars_by_td.get((s, d), [])])) >= 40
+                                or p1d_day_cnt.get(d, 0) >= 60
+                            )
+                        ][-15:]
+                        if len(p_days) < 8:
+                            p_days = [d for d in cand_pd if d < cand_day][-15:]
+
+                        sps: Dict[str, Dict[str, Any]] = {}
+                        for sym in sorted(fno_set):
+                            h_stats = []
+                            c_daily = []
+                            for pd_s in p_days:
+                                pbars = prior_bars_by_td.get((sym, pd_s), [])
+                                if pbars and is_complete_nse_15m_session([x[1] for x in pbars]):
+                                    po = pbars[0][2]
+                                    ph = max(x[3] for x in pbars)
+                                    pl = min(x[4] for x in pbars)
+                                    pc = pbars[-1][5]
+                                    c_daily.append(pc)
+                                    cv_p, tt_p = 0.0, 0.0
+                                    cvm_p, btm_p = {}, {}
+                                    for pb in pbars:
+                                        cv_p += pb[6]
+                                        bt_p = pb[5] * pb[6]
+                                        tt_p += bt_p
+                                        cvm_p[pb[1]] = cv_p
+                                        btm_p[pb[1]] = bt_p
+                                    h_stats.append({
+                                        "high": ph, "low": pl, "close": pc, "rng_pct": (ph - pl) / po * 100.0,
+                                        "turnover": tt_p, "cvm": cvm_p, "btm": btm_p,
+                                    })
+                                else:
+                                    d1_bar = p1d_by_sym.get(sym, {}).get(pd_s)
+                                    if d1_bar is not None:
+                                        po, ph, pl, pc, pv = d1_bar
+                                        c_daily.append(pc)
+                                        h_stats.append({
+                                            "high": ph, "low": pl, "close": pc, "rng_pct": (ph - pl) / po * 100.0,
+                                            "turnover": pc * pv, "cvm": {}, "btm": {},
+                                        })
+                            if len(h_stats) < 6:
+                                continue
+                            mt = statistics.median(x["turnover"] for x in h_stats)
+                            pdh_c, pdl_c, pdc_c = h_stats[-1]["high"], h_stats[-1]["low"], h_stats[-1]["close"]
+                            adr_c = sum(x["rng_pct"] for x in h_stats) / len(h_stats)
+                            if mt < 1e8 or adr_c < 1.2 or pdc_c < 50.0:
+                                continue
+                            r3_c = ((pdc_c / c_daily[-4] - 1.0) * 100.0) if len(c_daily) >= 4 else 0.0
+                            r10_c = ((pdc_c / c_daily[-11] - 1.0) * 100.0) if len(c_daily) >= 11 else r3_c
+                            rec_prev = []
+                            for pd_rev in reversed(p_days):
+                                prev_pb = prior_bars_by_td.get((sym, pd_rev), [])
+                                if prev_pb:
+                                    rec_prev = prev_pb[-16:]
+                                    break
+                            sps[sym] = {
+                                "hist_stats": h_stats, "med_turn": mt, "pdh": pdh_c, "pdl": pdl_c,
+                                "pdc": pdc_c, "adr": adr_c, "r3": r3_c, "r10": r10_c, "recent_prev": rec_prev,
+                            }
+                        _session_cache.update({
+                            "session_date": cand_day,
+                            "ready": True,
+                            "prev_c_before_day": prev_c_before_day,
+                            "sym_prior_summary": sps,
+                        })
+                        prior_ready = True
+                if not prior_ready:
+                    _session_cache["session_date"] = cand_day
+                    _session_cache["ready"] = False
+
+            if not _session_cache.get("ready"):
+                return BaselineEngine.build_book2_15m_snapshot(conn, as_of_ts=as_of_ts, _session_cache=None)
+
+            prev_c_map = _session_cache["prev_c_before_day"]
+            sym_prior_summary = _session_cache["sym_prior_summary"]
+            today_bars_by_t: Dict[str, List[Tuple[str, str, float, float, float, float, float]]] = defaultdict(list)
+            for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(
+                "SELECT ticker, date, open, high, low, close, volume FROM ohlcv "
+                "WHERE timeframe='15m' AND date >= ? AND date <= ? ORDER BY ticker, date ASC",
+                (f"{cand_day} 00:00:00", completed_bar_cutoff),
+            ):
+                if sym not in fno_set:
+                    continue
+                bo, bh, bl, bc, bv = float(bo), float(bh), float(bl), float(bc), float(bv or 0.0)
+                if (bo == 100.0 and bh == 102.0 and bl == 99.0 and bc == 101.5 and bv == 50000.0) or bo <= 0 or bc <= 0 or bh < bl:
+                    continue
+                s = str(dt_s)[:19]
+                hm_s = s[11:16]
+                if hm_s < "09:15" or hm_s > "15:15":
+                    continue
+                prev_c_t = prev_c_map.get(sym) if not today_bars_by_t[sym] else today_bars_by_t[sym][-1][5]
+                if prev_c_t is not None:
+                    lim_t = 0.25 if not today_bars_by_t[sym] else 0.18
+                    if not ((1.0 - lim_t) * prev_c_t <= bo <= (1.0 + lim_t) * prev_c_t and (1.0 - lim_t) * prev_c_t <= bc <= (1.0 + lim_t) * prev_c_t):
                         continue
-                prev_c = bc
-                by_d[d_s].append((s, hm, bo, bh, bl, bc, bv))
-            for d_s, blist in by_d.items():
-                bars_by_td[(sym, d_s)] = blist
-                day_tc[d_s] += 1
+                today_bars_by_t[sym].append((s, hm_s, bo, bh, bl, bc, bv))
 
-        valid_days = sorted(d for d, c in day_tc.items() if c >= 60)
-        if len(valid_days) < 11:
-            return {"as_of_ts": as_of_ts, "bar_hm": None, "items": [], "market_context": {}}
+            if len(today_bars_by_t) < 60:
+                return BaselineEngine.build_book2_15m_snapshot(conn, as_of_ts=as_of_ts, _session_cache=None)
 
-        session_date = valid_days[-1]
-        if as_of_ts is None:
-            now_live = datetime.now()
-            hm_live = now_live.strftime("%H:%M")
-            today_live = now_live.strftime("%Y-%m-%d")
-            # Fail-closed during active weekday market hours (09:15–15:30 IST) if today's 15m bars haven't reached >=60 F&O stocks yet
-            if now_live.weekday() < 5 and "09:15" <= hm_live <= "15:30" and session_date != today_live:
-                return {
-                    "as_of_ts": None,
-                    "session_date": today_live,
-                    "bar_hm": None,
-                    "is_sniffer_window": False,
-                    "items": [],
-                    "market_context": {"regime": "LIVE_FEED_WARMUP_FAIL_CLOSED", "fno_mkt_return_pct": 0.0, "fno_advance_ratio": 0.50},
-                }
+            session_date = cand_day
+            bars_by_td = {(sym, session_date): blist for sym, blist in today_bars_by_t.items()}
+            prior_days = []
+        else:
+            # Find recent 25 session dates strictly <= completed_bar_cutoff
+            lookback_65d = (decision_dt - timedelta(days=65)).strftime("%Y-%m-%d 00:00:00")
+            recent_dates_rows = conn.execute(
+                "SELECT DISTINCT substr(date,1,10) as d FROM ohlcv WHERE timeframe='15m' AND date >= ? AND date <= ? ORDER BY d DESC LIMIT 25",
+                (lookback_65d, completed_bar_cutoff),
+            ).fetchall()
+            if len(recent_dates_rows) < 12:
+                recent_dates_rows = conn.execute(
+                    "SELECT DISTINCT substr(date,1,10) as d FROM ohlcv WHERE timeframe='15m' AND date <= ? ORDER BY d DESC LIMIT 25",
+                    (completed_bar_cutoff,),
+                ).fetchall()
+            if len(recent_dates_rows) < 12:
+                return {"as_of_ts": decision_ts_str, "bar_hm": None, "items": [], "market_context": {}}
 
-        prior_days = [d for d in valid_days[:-1] if sum(1 for s in fno_set if len(bars_by_td.get((s, d), [])) >= 15) >= 60][-15:]
-        if len(prior_days) < 8:
-            prior_days = valid_days[:-1][-15:]
+            min_date = recent_dates_rows[-1][0]
+            q15 = """
+                SELECT ticker, date, open, high, low, close, volume
+                FROM ohlcv
+                WHERE timeframe='15m' AND date >= ? AND date <= ?
+                ORDER BY ticker, date ASC
+            """
+            raw_by_t: Dict[str, List[Tuple[str, str, str, float, float, float, float, float]]] = defaultdict(list)
+            for sym, dt_s, bo, bh, bl, bc, bv in conn.execute(q15, (f"{min_date} 00:00:00", completed_bar_cutoff)):
+                if sym not in fno_set:
+                    continue
+                bo, bh, bl, bc, bv = float(bo), float(bh), float(bl), float(bc), float(bv or 0.0)
+                if (bo == 100.0 and bh == 102.0 and bl == 99.0 and bc == 101.5 and bv == 50000.0) or bo <= 0 or bc <= 0 or bh < bl:
+                    continue
+                s = str(dt_s)[:19]
+                hm_s = s[11:16]
+                if hm_s < "09:15" or hm_s > "15:15":
+                    continue
+                raw_by_t[sym].append((s, s[:10], hm_s, bo, bh, bl, bc, bv))
 
-        # Determine latest common bar timestamp `hm` on `session_date` with >= 30 stocks
+            bars_by_td = {}
+            day_tc: Dict[str, int] = defaultdict(int)
+            for sym, rows in raw_by_t.items():
+                prev_c = None
+                by_d: Dict[str, List[Tuple[str, str, float, float, float, float, float]]] = defaultdict(list)
+                for s, d_s, hm, bo, bh, bl, bc, bv in rows:
+                    if prev_c is not None:
+                        lim = 0.25 if not by_d[d_s] else 0.18
+                        if not ((1.0 - lim) * prev_c <= bo <= (1.0 + lim) * prev_c and (1.0 - lim) * prev_c <= bc <= (1.0 + lim) * prev_c):
+                            continue
+                    prev_c = bc
+                    by_d[d_s].append((s, hm, bo, bh, bl, bc, bv))
+                for d_s, blist in by_d.items():
+                    bars_by_td[(sym, d_s)] = blist
+                    day_tc[d_s] += 1
+
+            valid_days = sorted(d for d, c in day_tc.items() if c >= 60)
+            if len(valid_days) < 11:
+                return {"as_of_ts": decision_ts_str, "bar_hm": None, "items": [], "market_context": {}}
+
+            session_date = valid_days[-1]
+            if as_of_ts is None:
+                hm_live = now_live.strftime("%H:%M")
+                today_live = now_live.strftime("%Y-%m-%d")
+                # Fail-closed during active weekday market hours (09:15–15:30 IST) if today's completed 15m bars haven't reached >=60 F&O stocks yet
+                if now_live.weekday() < 5 and "09:15" <= hm_live <= "15:30" and session_date != today_live:
+                    return {
+                        "as_of_ts": decision_ts_str,
+                        "session_date": today_live,
+                        "bar_hm": None,
+                        "is_sniffer_window": False,
+                        "items": [],
+                        "market_context": {"regime": "LIVE_FEED_WARMUP_FAIL_CLOSED", "fno_mkt_return_pct": 0.0, "fno_advance_ratio": 0.50},
+                    }
+
+            # Load authoritative prior 1d bars `< session_date` as fallback when any prior day's 15m capture is partial
+            ohlcv_cols = {r[1] for r in conn.execute("PRAGMA table_info(ohlcv)").fetchall()}
+            src_sel = ", source" if "source" in ohlcv_cols else ", '' AS source"
+            prior_1d_by_sym: Dict[str, Dict[str, Tuple[float, float, float, float, float]]] = defaultdict(dict)
+            prior_1d_day_cnt: Dict[str, int] = defaultdict(int)
+            for sym, d1_s, bo, bh, bl, bc, bv, src in conn.execute(
+                f"""
+                SELECT ticker, substr(date,1,10) as d, open, high, low, close, volume{src_sel}
+                FROM ohlcv
+                WHERE timeframe='1d' AND date >= ? AND date < ? AND substr(date,1,10) >= ? AND substr(date,1,10) < ?
+                ORDER BY ticker, date ASC
+                """,
+                (min_date, f"{session_date}z", min_date, session_date),
+            ):
+                if sym not in fno_set:
+                    continue
+                bo, bh, bl, bc, bv = float(bo), float(bh), float(bl), float(bc), float(bv or 0.0)
+                if bo <= 0 or bc <= 0 or bh < bl:
+                    continue
+                if str(src or "") == "upstox_15m_eod_rollup":
+                    pb_chk = bars_by_td.get((sym, str(d1_s)), [])
+                    if pb_chk and not is_complete_nse_15m_session([x[1] for x in pb_chk]):
+                        continue
+                prior_1d_by_sym[sym][str(d1_s)] = (bo, bh, bl, bc, bv)
+                prior_1d_day_cnt[str(d1_s)] += 1
+
+            cand_prior_days = sorted(set(valid_days[:-1]) | set(prior_1d_day_cnt.keys()))
+            prior_days = [
+                d for d in cand_prior_days
+                if d < session_date and (
+                    sum(1 for s in fno_set if is_complete_nse_15m_session([x[1] for x in bars_by_td.get((s, d), [])])) >= 40
+                    or prior_1d_day_cnt.get(d, 0) >= 60
+                )
+            ][-15:]
+            if len(prior_days) < 8:
+                prior_days = [d for d in cand_prior_days if d < session_date][-15:]
+
+        # Determine latest common completed bar timestamp `hm` on `session_date` with >= 30 stocks
         hm_counts: Dict[str, int] = defaultdict(int)
         for sym in fno_set:
             for b in bars_by_td.get((sym, session_date), []):
                 hm_counts[b[1]] += 1
         valid_hms = sorted(hm for hm, cnt in hm_counts.items() if cnt >= 30)
         if not valid_hms:
-            return {"as_of_ts": as_of_ts, "bar_hm": None, "items": [], "market_context": {}}
+            return {"as_of_ts": decision_ts_str, "bar_hm": None, "items": [], "market_context": {}}
         target_hm = valid_hms[-1]
 
         # Compute point-in-time market return & breadth at `target_hm`
@@ -591,41 +888,64 @@ class BaselineEngine:
             if not blist_today or blist_today[-1][1] != target_hm:
                 continue
 
-            hist_stats = []
-            closes_daily = []
-            for pd_s in prior_days:
-                pbars = bars_by_td.get((sym, pd_s), [])
-                if len(pbars) < 10:
+            if sym_prior_summary is not None:
+                ps = sym_prior_summary.get(sym)
+                if ps is None:
                     continue
-                po = pbars[0][2]
-                ph = max(x[3] for x in pbars)
-                pl = min(x[4] for x in pbars)
-                pc = pbars[-1][5]
-                closes_daily.append(pc)
-                cv_p, tt_p = 0.0, 0.0
-                cvm_p, btm_p = {}, {}
-                for pb in pbars:
-                    cv_p += pb[6]
-                    bt_p = pb[5] * pb[6]
-                    tt_p += bt_p
-                    cvm_p[pb[1]] = cv_p
-                    btm_p[pb[1]] = bt_p
-                hist_stats.append({
-                    "high": ph, "low": pl, "close": pc, "rng_pct": (ph - pl) / po * 100.0,
-                    "turnover": tt_p, "cvm": cvm_p, "btm": btm_p,
-                })
+                hist_stats = ps["hist_stats"]
+                med_turn, pdh, pdl, pdc, adr = ps["med_turn"], ps["pdh"], ps["pdl"], ps["pdc"], ps["adr"]
+                r3, r10 = ps["r3"], ps["r10"]
+                recent_prev = ps["recent_prev"]
+            else:
+                hist_stats = []
+                closes_daily = []
+                for pd_s in prior_days:
+                    pbars = bars_by_td.get((sym, pd_s), [])
+                    if pbars and is_complete_nse_15m_session([x[1] for x in pbars]):
+                        po = pbars[0][2]
+                        ph = max(x[3] for x in pbars)
+                        pl = min(x[4] for x in pbars)
+                        pc = pbars[-1][5]
+                        closes_daily.append(pc)
+                        cv_p, tt_p = 0.0, 0.0
+                        cvm_p, btm_p = {}, {}
+                        for pb in pbars:
+                            cv_p += pb[6]
+                            bt_p = pb[5] * pb[6]
+                            tt_p += bt_p
+                            cvm_p[pb[1]] = cv_p
+                            btm_p[pb[1]] = bt_p
+                        hist_stats.append({
+                            "high": ph, "low": pl, "close": pc, "rng_pct": (ph - pl) / po * 100.0,
+                            "turnover": tt_p, "cvm": cvm_p, "btm": btm_p,
+                        })
+                    else:
+                        d1_bar = prior_1d_by_sym.get(sym, {}).get(pd_s)
+                        if d1_bar is not None:
+                            po, ph, pl, pc, pv = d1_bar
+                            closes_daily.append(pc)
+                            hist_stats.append({
+                                "high": ph, "low": pl, "close": pc, "rng_pct": (ph - pl) / po * 100.0,
+                                "turnover": pc * pv, "cvm": {}, "btm": {},
+                            })
 
-            if len(hist_stats) < 6:
-                continue
+                if len(hist_stats) < 6:
+                    continue
 
-            med_turn = statistics.median(x["turnover"] for x in hist_stats)
-            pdh, pdl, pdc = hist_stats[-1]["high"], hist_stats[-1]["low"], hist_stats[-1]["close"]
-            adr = sum(x["rng_pct"] for x in hist_stats) / len(hist_stats)
-            if med_turn < 1e8 or adr < 1.2 or pdc < 50.0:
-                continue
+                med_turn = statistics.median(x["turnover"] for x in hist_stats)
+                pdh, pdl, pdc = hist_stats[-1]["high"], hist_stats[-1]["low"], hist_stats[-1]["close"]
+                adr = sum(x["rng_pct"] for x in hist_stats) / len(hist_stats)
+                if med_turn < 1e8 or adr < 1.2 or pdc < 50.0:
+                    continue
 
-            r3 = ((pdc / closes_daily[-4] - 1.0) * 100.0) if len(closes_daily) >= 4 else 0.0
-            r10 = ((pdc / closes_daily[-11] - 1.0) * 100.0) if len(closes_daily) >= 11 else r3
+                r3 = ((pdc / closes_daily[-4] - 1.0) * 100.0) if len(closes_daily) >= 4 else 0.0
+                r10 = ((pdc / closes_daily[-11] - 1.0) * 100.0) if len(closes_daily) >= 11 else r3
+                recent_prev = []
+                for pd_rev in reversed(prior_days):
+                    prev_pb = bars_by_td.get((sym, pd_rev), [])
+                    if prev_pb:
+                        recent_prev = prev_pb[-16:]
+                        break
 
             d_o = blist_today[0][2]
             b_last = blist_today[-1]
@@ -650,7 +970,7 @@ class BaselineEngine:
             if len(hvols) < 4:
                 continue
             rvol = cv / max(1.0, statistics.median(hvols))
-            b_turns = [x["btm"].get(hm, x["turnover"] / 25.0) for x in hist_stats]
+            b_turns = [x["btm"].get(hm, x["turnover"] / 25.0) for x in hist_stats if x["btm"].get(hm, 0.0) > 0]
             med_bt = statistics.median(b_turns) if b_turns else (med_turn / 25.0)
 
             atr_px = pdc * adr / 100.0
@@ -659,10 +979,8 @@ class BaselineEngine:
             gap_pct = (d_o - pdc) / pdc * 100.0
             vwap_atr = (bc - vwap) / max(1e-6, atr_px)
 
-            # Build trailing 18 completed 15m closes/OHLC for RSI14 & ADX14 telemetry
-            recent_15m_bars = []
-            if len(prior_days) >= 1:
-                recent_15m_bars.extend(bars_by_td.get((sym, prior_days[-1]), [])[-16:])
+            # Build trailing completed 15m closes/OHLC for RSI14 & ADX14 telemetry
+            recent_15m_bars = list(recent_prev)
             recent_15m_bars.extend(blist_today)
             rsi14 = compute_rsi_14([x[5] for x in recent_15m_bars[-20:]])
             adx14 = compute_adx_proxy_14([(x[3], x[4], x[5]) for x in recent_15m_bars[-16:]])
@@ -745,13 +1063,27 @@ class BaselineEngine:
             for sec, vals in sec_rets_grp.items()
         }
 
-        eval_cutoff_ts = f"{session_date} {target_hm}:59"
+        eval_cutoff_ts = decision_ts_str
+        min_fresh_ts = f"{session_date} 09:15:00" if as_of_ts else (decision_dt - timedelta(minutes=45)).strftime("%Y-%m-%d %H:%M:%S")
         fno_cache_b2: Dict[str, Tuple[Any, Any]] = {}
         try:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_option_chain_cache'").fetchone():
+                fno_cols = {r[1] for r in conn.execute("PRAGMA table_info(fno_option_chain_cache)").fetchall()}
+                fresh_clause = (
+                    "AND COALESCE(freshness_state, 'FRESH') NOT IN ('UNAVAILABLE', 'STALE')"
+                    if "freshness_state" in fno_cols else ""
+                )
+                ts_norm_expr = "REPLACE(substr(fetched_at, 1, 19), 'T', ' ')"
                 for rf in conn.execute(
-                    "SELECT symbol, pcr, buildup FROM fno_option_chain_cache WHERE fetched_at <= ?",
-                    (eval_cutoff_ts,),
+                    f"""
+                    SELECT symbol, pcr, buildup
+                    FROM fno_option_chain_cache
+                    WHERE pcr IS NOT NULL
+                      {fresh_clause}
+                      AND {ts_norm_expr} >= ?
+                      AND {ts_norm_expr} <= ?
+                    """,
+                    (min_fresh_ts, eval_cutoff_ts),
                 ).fetchall():
                     if rf[0]:
                         fno_cache_b2[str(rf[0]).strip().upper()] = (rf[1], rf[2])
@@ -815,8 +1147,12 @@ class BaselineEngine:
                     it["l1_is_crossed"] = bool(ms.get("is_crossed_book", False))
                     it["l1_microprice"] = ms.get("microprice")
 
+        completed_ts_str = f"{session_date} {target_hm}:00"
+        eff_as_of_ts = decision_ts_str if (as_of_ts is not None or session_date == decision_dt.strftime("%Y-%m-%d")) else completed_ts_str
         return {
-            "as_of_ts": f"{session_date} {target_hm}:00",
+            "as_of_ts": eff_as_of_ts,
+            "decision_ts": decision_ts_str,
+            "completed_bar_ts": completed_ts_str,
             "session_date": session_date,
             "bar_hm": target_hm,
             "is_sniffer_window": is_sniffer_window,

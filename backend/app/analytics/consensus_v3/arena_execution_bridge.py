@@ -35,6 +35,7 @@ from app.analytics.consensus_v3.math_and_costs import (
     compute_nse_cnc_charges,
     compute_nse_mis_charges,
     compute_whole_shares,
+    is_complete_nse_15m_session,
     round_nse_eq_tick,
 )
 
@@ -150,186 +151,195 @@ _ARENA_BRIDGE_LOCK = threading.RLock()
 _ARENA_BRIDGE_INSTANCE: Optional["ConsensusArenaExecutionBridge"] = None
 
 
-def init_consensus_v3_tables(db_path: Optional[str] = None) -> None:
+def _init_consensus_v3_schema_on_conn(conn: sqlite3.Connection) -> None:
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consensus_v3_arena_state (
+            session_id TEXT PRIMARY KEY,
+            funded_capital_inr REAL NOT NULL DEFAULT 400000.0,
+            realized_pnl_inr REAL NOT NULL DEFAULT 0.0,
+            peak_equity_inr REAL NOT NULL DEFAULT 400000.0,
+            max_drawdown_pct REAL NOT NULL DEFAULT 0.0,
+            execution_mode TEXT NOT NULL DEFAULT 'DUAL_FUNDED_CASH_ARENA',
+            book1_max_slots INTEGER NOT NULL DEFAULT 8,
+            book2_max_slots INTEGER NOT NULL DEFAULT 4,
+            last_book1_rebalance_date TEXT,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consensus_v3_pending_orders (
+            order_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            book TEXT NOT NULL,
+            product_type TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            instrument_key TEXT,
+            direction TEXT NOT NULL,
+            shares INTEGER NOT NULL,
+            signal_close_px REAL NOT NULL,
+            limit_price REAL NOT NULL,
+            reserved_cash_inr REAL NOT NULL,
+            stop_loss_px REAL NOT NULL,
+            scheduled_exit_hm TEXT,
+            status TEXT NOT NULL DEFAULT 'PENDING_RESERVED',
+            execution_env TEXT NOT NULL DEFAULT 'PAPER_SHADOW',
+            broker_order_id TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            resolved_at TEXT,
+            resolution_note TEXT,
+            details_json TEXT
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consensus_v3_positions (
+            position_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            order_id TEXT,
+            book TEXT NOT NULL,
+            product_type TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            instrument_key TEXT,
+            direction TEXT NOT NULL,
+            shares INTEGER NOT NULL,
+            entry_price REAL NOT NULL,
+            invested_notional_inr REAL NOT NULL,
+            stop_loss_px REAL NOT NULL,
+            scheduled_exit TEXT,
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            execution_env TEXT NOT NULL DEFAULT 'PAPER_SHADOW',
+            current_price REAL NOT NULL,
+            unrealized_pnl_inr REAL NOT NULL DEFAULT 0.0,
+            entry_time TEXT NOT NULL,
+            exit_price REAL,
+            exit_time TEXT,
+            exit_reason TEXT,
+            gross_pnl_inr REAL NOT NULL DEFAULT 0.0,
+            fees_inr REAL NOT NULL DEFAULT 0.0,
+            net_pnl_inr REAL NOT NULL DEFAULT 0.0,
+            details_json TEXT
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consensus_v3_signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_id TEXT NOT NULL,
+            evaluated_at TEXT NOT NULL,
+            book TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            abstain_reason TEXT,
+            limit_or_ref_px REAL NOT NULL,
+            stop_loss_px REAL,
+            e_qlib_net_bps REAL,
+            e_legacy_net_bps REAL,
+            disagreement_bps REAL,
+            edge_penalized_bps REAL,
+            legacy_win_prob REAL,
+            payload_json TEXT NOT NULL
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consensus_v3_live_intents (
+            intent_id TEXT PRIMARY KEY,
+            order_or_pos_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            product_type TEXT NOT NULL,
+            order_type TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            instrument_key TEXT NOT NULL,
+            shares INTEGER NOT NULL,
+            price REAL NOT NULL,
+            state TEXT NOT NULL,
+            broker_order_id TEXT,
+            rejection_reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consensus_v3_risk_ledger (
+            session_date TEXT PRIMARY KEY,
+            realized_pnl_inr REAL NOT NULL DEFAULT 0.0,
+            fills_today INTEGER NOT NULL DEFAULT 0,
+            circuit_breaker_tripped INTEGER NOT NULL DEFAULT 0,
+            trip_reason TEXT,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consensus_v3_capital_flows (
+            flow_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            flow_type TEXT NOT NULL,
+            amount_inr REAL NOT NULL,
+            unit_nav_at_flow REAL NOT NULL,
+            units_delta REAL NOT NULL,
+            deploy_mode TEXT,
+            note TEXT,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_cv3_pending_status ON consensus_v3_pending_orders(session_id, status);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_cv3_pos_status ON consensus_v3_positions(session_id, status);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_cv3_pos_exit_time ON consensus_v3_positions(session_id, book, status, exit_time);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_cv3_signals_time ON consensus_v3_signals(evaluated_at DESC);")
+
+    # Additive non-destructive schema migrations
+    additive_cols = [
+        ("consensus_v3_arena_state", "intraday_mis_leverage", "REAL NOT NULL DEFAULT 1.0"),
+        ("consensus_v3_arena_state", "margin_mode", "TEXT NOT NULL DEFAULT 'CASH_1X'"),
+        ("consensus_v3_arena_state", "max_risk_per_trade_pct", "REAL NOT NULL DEFAULT 0.50"),
+        ("consensus_v3_arena_state", "nav_units", "REAL NOT NULL DEFAULT 4000.0"),
+        ("consensus_v3_arena_state", "unit_nav", "REAL NOT NULL DEFAULT 100.0"),
+        ("consensus_v3_arena_state", "net_contributions_inr", "REAL NOT NULL DEFAULT 400000.0"),
+        ("consensus_v3_arena_state", "topup_deploy_mode", "TEXT NOT NULL DEFAULT 'AUTO_4GATE_PMS'"),
+        ("consensus_v3_arena_state", "intraday_cash_reserve_pct", "REAL NOT NULL DEFAULT 20.0"),
+        ("consensus_v3_arena_state", "option_sniffer_reserve_inr", "REAL NOT NULL DEFAULT 0.0"),
+        ("consensus_v3_arena_state", "ddpi_confirmed", "INTEGER NOT NULL DEFAULT 0"),
+        ("consensus_v3_pending_orders", "exposure_notional_inr", "REAL"),
+        ("consensus_v3_pending_orders", "effective_leverage", "REAL NOT NULL DEFAULT 1.0"),
+        ("consensus_v3_pending_orders", "margin_source", "TEXT NOT NULL DEFAULT 'CASH_1X_EXACT'"),
+        ("consensus_v3_positions", "margin_used_inr", "REAL"),
+        ("consensus_v3_positions", "effective_leverage", "REAL NOT NULL DEFAULT 1.0"),
+        ("consensus_v3_positions", "margin_source", "TEXT NOT NULL DEFAULT 'CASH_1X_EXACT'"),
+    ]
+    for tbl_name, col_name, col_def in additive_cols:
+        try:
+            cur.execute(f"ALTER TABLE {tbl_name} ADD COLUMN {col_name} {col_def}")
+        except sqlite3.OperationalError:
+            pass
+    conn.commit()
+
+
+def init_consensus_v3_tables(db_path: Optional[str] = None, conn: Optional[sqlite3.Connection] = None) -> None:
+    if conn is not None:
+        with _ARENA_BRIDGE_LOCK:
+            _init_consensus_v3_schema_on_conn(conn)
+        return
     target_db = db_path or get_db_path()
     with _ARENA_BRIDGE_LOCK:
-        with sqlite3.connect(target_db, timeout=12.0) as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS consensus_v3_arena_state (
-                    session_id TEXT PRIMARY KEY,
-                    funded_capital_inr REAL NOT NULL DEFAULT 400000.0,
-                    realized_pnl_inr REAL NOT NULL DEFAULT 0.0,
-                    peak_equity_inr REAL NOT NULL DEFAULT 400000.0,
-                    max_drawdown_pct REAL NOT NULL DEFAULT 0.0,
-                    execution_mode TEXT NOT NULL DEFAULT 'DUAL_FUNDED_CASH_ARENA',
-                    book1_max_slots INTEGER NOT NULL DEFAULT 8,
-                    book2_max_slots INTEGER NOT NULL DEFAULT 4,
-                    last_book1_rebalance_date TEXT,
-                    updated_at TEXT NOT NULL
-                );
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS consensus_v3_pending_orders (
-                    order_id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL,
-                    book TEXT NOT NULL,
-                    product_type TEXT NOT NULL,
-                    ticker TEXT NOT NULL,
-                    symbol TEXT NOT NULL,
-                    instrument_key TEXT,
-                    direction TEXT NOT NULL,
-                    shares INTEGER NOT NULL,
-                    signal_close_px REAL NOT NULL,
-                    limit_price REAL NOT NULL,
-                    reserved_cash_inr REAL NOT NULL,
-                    stop_loss_px REAL NOT NULL,
-                    scheduled_exit_hm TEXT,
-                    status TEXT NOT NULL DEFAULT 'PENDING_RESERVED',
-                    execution_env TEXT NOT NULL DEFAULT 'PAPER_SHADOW',
-                    broker_order_id TEXT,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    resolved_at TEXT,
-                    resolution_note TEXT,
-                    details_json TEXT
-                );
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS consensus_v3_positions (
-                    position_id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL,
-                    order_id TEXT,
-                    book TEXT NOT NULL,
-                    product_type TEXT NOT NULL,
-                    ticker TEXT NOT NULL,
-                    symbol TEXT NOT NULL,
-                    instrument_key TEXT,
-                    direction TEXT NOT NULL,
-                    shares INTEGER NOT NULL,
-                    entry_price REAL NOT NULL,
-                    invested_notional_inr REAL NOT NULL,
-                    stop_loss_px REAL NOT NULL,
-                    scheduled_exit TEXT,
-                    status TEXT NOT NULL DEFAULT 'OPEN',
-                    execution_env TEXT NOT NULL DEFAULT 'PAPER_SHADOW',
-                    current_price REAL NOT NULL,
-                    unrealized_pnl_inr REAL NOT NULL DEFAULT 0.0,
-                    entry_time TEXT NOT NULL,
-                    exit_price REAL,
-                    exit_time TEXT,
-                    exit_reason TEXT,
-                    gross_pnl_inr REAL NOT NULL DEFAULT 0.0,
-                    fees_inr REAL NOT NULL DEFAULT 0.0,
-                    net_pnl_inr REAL NOT NULL DEFAULT 0.0,
-                    details_json TEXT
-                );
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS consensus_v3_signals (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    scan_id TEXT NOT NULL,
-                    evaluated_at TEXT NOT NULL,
-                    book TEXT NOT NULL,
-                    ticker TEXT NOT NULL,
-                    symbol TEXT NOT NULL,
-                    direction TEXT NOT NULL,
-                    decision TEXT NOT NULL,
-                    abstain_reason TEXT,
-                    limit_or_ref_px REAL NOT NULL,
-                    stop_loss_px REAL,
-                    e_qlib_net_bps REAL,
-                    e_legacy_net_bps REAL,
-                    disagreement_bps REAL,
-                    edge_penalized_bps REAL,
-                    legacy_win_prob REAL,
-                    payload_json TEXT NOT NULL
-                );
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS consensus_v3_live_intents (
-                    intent_id TEXT PRIMARY KEY,
-                    order_or_pos_id TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    product_type TEXT NOT NULL,
-                    order_type TEXT NOT NULL,
-                    ticker TEXT NOT NULL,
-                    instrument_key TEXT NOT NULL,
-                    shares INTEGER NOT NULL,
-                    price REAL NOT NULL,
-                    state TEXT NOT NULL,
-                    broker_order_id TEXT,
-                    rejection_reason TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS consensus_v3_risk_ledger (
-                    session_date TEXT PRIMARY KEY,
-                    realized_pnl_inr REAL NOT NULL DEFAULT 0.0,
-                    fills_today INTEGER NOT NULL DEFAULT 0,
-                    circuit_breaker_tripped INTEGER NOT NULL DEFAULT 0,
-                    trip_reason TEXT,
-                    updated_at TEXT NOT NULL
-                );
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS consensus_v3_capital_flows (
-                    flow_id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL,
-                    flow_type TEXT NOT NULL,
-                    amount_inr REAL NOT NULL,
-                    unit_nav_at_flow REAL NOT NULL,
-                    units_delta REAL NOT NULL,
-                    deploy_mode TEXT,
-                    note TEXT,
-                    created_at TEXT NOT NULL
-                );
-                """
-            )
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_cv3_pending_status ON consensus_v3_pending_orders(session_id, status);")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_cv3_pos_status ON consensus_v3_positions(session_id, status);")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_cv3_signals_time ON consensus_v3_signals(evaluated_at DESC);")
-
-            # Additive non-destructive schema migrations
-            additive_cols = [
-                ("consensus_v3_arena_state", "intraday_mis_leverage", "REAL NOT NULL DEFAULT 1.0"),
-                ("consensus_v3_arena_state", "margin_mode", "TEXT NOT NULL DEFAULT 'CASH_1X'"),
-                ("consensus_v3_arena_state", "max_risk_per_trade_pct", "REAL NOT NULL DEFAULT 0.50"),
-                ("consensus_v3_arena_state", "nav_units", "REAL NOT NULL DEFAULT 4000.0"),
-                ("consensus_v3_arena_state", "unit_nav", "REAL NOT NULL DEFAULT 100.0"),
-                ("consensus_v3_arena_state", "net_contributions_inr", "REAL NOT NULL DEFAULT 400000.0"),
-                ("consensus_v3_arena_state", "topup_deploy_mode", "TEXT NOT NULL DEFAULT 'AUTO_4GATE_PMS'"),
-                ("consensus_v3_arena_state", "intraday_cash_reserve_pct", "REAL NOT NULL DEFAULT 20.0"),
-                ("consensus_v3_arena_state", "option_sniffer_reserve_inr", "REAL NOT NULL DEFAULT 0.0"),
-                ("consensus_v3_arena_state", "ddpi_confirmed", "INTEGER NOT NULL DEFAULT 0"),
-                ("consensus_v3_pending_orders", "exposure_notional_inr", "REAL"),
-                ("consensus_v3_pending_orders", "effective_leverage", "REAL NOT NULL DEFAULT 1.0"),
-                ("consensus_v3_pending_orders", "margin_source", "TEXT NOT NULL DEFAULT 'CASH_1X_EXACT'"),
-                ("consensus_v3_positions", "margin_used_inr", "REAL"),
-                ("consensus_v3_positions", "effective_leverage", "REAL NOT NULL DEFAULT 1.0"),
-                ("consensus_v3_positions", "margin_source", "TEXT NOT NULL DEFAULT 'CASH_1X_EXACT'"),
-            ]
-            for tbl_name, col_name, col_def in additive_cols:
-                try:
-                    cur.execute(f"ALTER TABLE {tbl_name} ADD COLUMN {col_name} {col_def}")
-                except sqlite3.OperationalError:
-                    pass
-            conn.commit()
+        with sqlite3.connect(target_db, timeout=12.0) as c:
+            _init_consensus_v3_schema_on_conn(c)
 
 
 class ConsensusArenaExecutionBridge:
@@ -338,14 +348,24 @@ class ConsensusArenaExecutionBridge:
     Boots strictly DISARMED (`simulation_mode = True`) on every process start!
     """
 
-    def __init__(self, db_path: Optional[str] = None, session_id: str = "default_v3_arena"):
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        session_id: str = "default_v3_arena",
+        persistent_conn: Optional[sqlite3.Connection] = None,
+        isolate_risk_ledger: bool = False,
+    ):
         self.db_path = db_path or get_db_path()
+        self._persistent_conn = persistent_conn
+        if self._persistent_conn is not None:
+            self._persistent_conn.row_factory = sqlite3.Row
+        self._isolate_risk_ledger = bool(isolate_risk_ledger)
         self.shadow_session_id = session_id
         self.live_session_id = "live_v3_upstox" if session_id == "default_v3_arena" else f"{session_id}__live_upstox"
         self._lock = threading.RLock()
         self._margin_cache: Dict[str, tuple] = {}
         self._live_orders_cache: Tuple[float, Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]] = (0.0, {}, {})
-        init_consensus_v3_tables(self.db_path)
+        init_consensus_v3_tables(self.db_path, conn=self._persistent_conn)
 
         # Hard-locked paper safety defaults (AGENTS.md Rules 2 & 6)
         self._is_live_armed: bool = False
@@ -386,11 +406,15 @@ class ConsensusArenaExecutionBridge:
         return self._current_pin
 
     def _conn(self) -> sqlite3.Connection:
+        if self._persistent_conn is not None:
+            return self._persistent_conn
         c = sqlite3.connect(self.db_path, timeout=12.0)
         c.row_factory = sqlite3.Row
         return c
 
     def _risk_date_key(self, sid: str, today_s: str) -> str:
+        if self._isolate_risk_ledger:
+            return f"{today_s}__{sid}"
         return today_s if sid == self.shadow_session_id else f"{today_s}__LIVE"
 
     def _has_open_live_exposure(self, conn: sqlite3.Connection) -> bool:
@@ -582,7 +606,10 @@ class ConsensusArenaExecutionBridge:
                 conn.execute("DELETE FROM consensus_v3_pending_orders WHERE session_id = ?", (self.shadow_session_id,))
                 conn.execute("DELETE FROM consensus_v3_positions WHERE session_id = ?", (self.shadow_session_id,))
                 conn.execute("DELETE FROM consensus_v3_capital_flows WHERE session_id = ?", (self.shadow_session_id,))
-                conn.execute("DELETE FROM consensus_v3_risk_ledger WHERE session_date NOT LIKE '%__LIVE'")
+                if self._isolate_risk_ledger:
+                    conn.execute("DELETE FROM consensus_v3_risk_ledger WHERE session_date LIKE ?", (f"%__{self.shadow_session_id}",))
+                else:
+                    conn.execute("DELETE FROM consensus_v3_risk_ledger WHERE session_date NOT LIKE '%__LIVE'")
                 init_u = round(cap / 100.0, 6)
                 conn.execute(
                     """
@@ -2146,6 +2173,20 @@ class ConsensusArenaExecutionBridge:
                 l1_map = {}
 
             with self._conn() as conn:
+                # Never reuse a Book-2 slot closed on the current 15m sweep slot (`no_same_bar_slot_reuse`)
+                slot_15m_start = ts.replace(minute=(ts.minute // 15) * 15, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+                closed_same_tick = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM consensus_v3_positions
+                    WHERE session_id = ? AND book = 'BOOK2_INTRADAY_MIS_SNIFFER'
+                      AND status = 'CLOSED' AND exit_time >= ? AND exit_time <= ?
+                    """,
+                    (sid, slot_15m_start, now_s),
+                ).fetchone()[0]
+                avail_b2_slots = max(0, avail_b2_slots - int(closed_same_tick or 0))
+                if avail_b2_slots <= 0:
+                    return []
+
                 already_today = {
                     r[0]
                     for r in conn.execute(
@@ -2553,6 +2594,13 @@ class ConsensusArenaExecutionBridge:
           3. Live `FinBERT` severe regulatory/governance shock (`Neg >= 0.85` + regulatory keyword) confirmed by `<= -3.0%` price drop.
           Gracefully skips on synthetic `<200`-day test databases.
         """
+        try:
+            ref_today_dt = datetime.strptime(str(today_s)[:10], "%Y-%m-%d")
+            prev_day_s = (ref_today_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        except Exception:
+            prev_day_s = today_s
+        max_1d_day = today_s if hm_now >= "15:35" else prev_day_s
+
         rows_1d = conn.execute(
             """
             SELECT substr(date,1,10) as d, open, high, low, close, volume
@@ -2560,31 +2608,34 @@ class ConsensusArenaExecutionBridge:
             WHERE ticker = ? AND timeframe = '1d' AND substr(date,1,10) <= ?
             ORDER BY date DESC LIMIT 210
             """,
-            (sym, today_s),
+            (sym, max_1d_day),
         ).fetchall()
         by_d: Dict[str, Tuple[float, float, float, float, float]] = {}
         for r in rows_1d:
             if float(r[4] or 0) > 0:
                 by_d[str(r[0])] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5] or 0.0))
 
-        # Stitch completed post-2026-09-24 15m sessions (excluding incomplete active session < 15:30 IST)
+        # Stitch only complete regular post-2026-09-24 15m sessions (never incomplete captures or pre-15:35 active day)
         rows_15m = conn.execute(
             """
-            SELECT substr(date,1,10) as d, open, high, low, close, volume
+            SELECT substr(date,1,10) as d, substr(date,12,5) as hm, open, high, low, close, volume
             FROM ohlcv
-            WHERE ticker = ? AND timeframe = '15m' AND date >= '2026-09-24' AND substr(date,1,10) <= ?
+            WHERE ticker = ? AND timeframe = '15m' AND date >= '2026-09-24'
+              AND substr(date,1,10) <= ? AND substr(date,12,5) >= '09:15' AND substr(date,12,5) <= '15:15'
             ORDER BY date ASC
             """,
-            (sym, today_s),
+            (sym, max_1d_day),
         ).fetchall()
-        g15: Dict[str, list] = {}
+        g15: Dict[str, Dict[str, Tuple[float, float, float, float, float]]] = {}
         for r in rows_15m:
-            if float(r[4] or 0) > 0:
-                g15.setdefault(str(r[0]), []).append((float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5] or 0.0)))
-        for d_s, bls in g15.items():
-            if d_s == today_s and hm_now < "15:30" and len(bls) < 25:
+            if float(r[5] or 0) > 0 and float(r[3]) >= float(r[4]):
+                g15.setdefault(str(r[0]), {})[str(r[1])] = (float(r[2]), float(r[3]), float(r[4]), float(r[5]), float(r[6] or 0.0))
+        for d_s, slot_map in g15.items():
+            if d_s == today_s and hm_now < "15:35":
                 continue
-            if len(bls) >= (24 if d_s == today_s else 15):
+            hms_sorted = sorted(slot_map.keys())
+            if d_s not in by_d and is_complete_nse_15m_session(hms_sorted):
+                bls = [slot_map[hm] for hm in hms_sorted]
                 by_d[d_s] = (bls[0][0], max(x[1] for x in bls), min(x[2] for x in bls), bls[-1][3], sum(x[4] for x in bls))
 
         sdays = sorted(by_d.keys())
@@ -2766,9 +2817,13 @@ class ConsensusArenaExecutionBridge:
                     return ltp, latest_b, max_high, min_low
 
                 if prod_type == "CNC":
+                    max_1d_day = today_s if hm_now >= "15:35" else (ts - timedelta(days=1)).strftime("%Y-%m-%d")
+                    after_day = str(after_ts)[:10]
+                    after_hm = str(after_ts)[11:16] if len(str(after_ts)) >= 16 else "15:30"
+                    op_1d = ">=" if (hm_now >= "15:35" and after_hm < "15:25") else ">"
                     row_1d = conn.execute(
-                        "SELECT date, open, high, low, close FROM ohlcv WHERE ticker = ? AND timeframe = '1d' AND substr(date,1,10) > ? AND substr(date,1,10) <= ? ORDER BY date DESC LIMIT 1",
-                        (sym, str(after_ts)[:10], today_s),
+                        f"SELECT date, open, high, low, close FROM ohlcv WHERE ticker = ? AND timeframe = '1d' AND substr(date,1,10) {op_1d} ? AND substr(date,1,10) <= ? ORDER BY date DESC LIMIT 1",
+                        (sym, after_day, max_1d_day),
                     ).fetchone()
                     if row_1d:
                         return ltp, row_1d, float(row_1d[2]), float(row_1d[3])
@@ -3468,17 +3523,26 @@ class ConsensusArenaExecutionBridge:
             "retry_pending_positions": retry_pending,
         }
 
-    def get_positions_and_reservations(self, limit: int = 100) -> Dict[str, Any]:
+    def get_positions_and_reservations(self, limit: Optional[int] = 100) -> Dict[str, Any]:
         acct = self.get_arena_accounting()
         sid = acct["session_id"]
         with self._conn() as conn:
-            pend = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM consensus_v3_pending_orders WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
-                    (sid, limit),
-                ).fetchall()
-            ]
+            if limit is None:
+                pend = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM consensus_v3_pending_orders WHERE session_id = ? ORDER BY created_at DESC",
+                        (sid,),
+                    ).fetchall()
+                ]
+            else:
+                pend = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM consensus_v3_pending_orders WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+                        (sid, int(limit)),
+                    ).fetchall()
+                ]
             open_p = [
                 dict(r)
                 for r in conn.execute(
@@ -3486,13 +3550,22 @@ class ConsensusArenaExecutionBridge:
                     (sid,),
                 ).fetchall()
             ]
-            closed_p = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM consensus_v3_positions WHERE session_id = ? AND status = 'CLOSED' ORDER BY exit_time DESC LIMIT ?",
-                    (sid, limit),
-                ).fetchall()
-            ]
+            if limit is None:
+                closed_p = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM consensus_v3_positions WHERE session_id = ? AND status = 'CLOSED' ORDER BY exit_time DESC",
+                        (sid,),
+                    ).fetchall()
+                ]
+            else:
+                closed_p = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM consensus_v3_positions WHERE session_id = ? AND status = 'CLOSED' ORDER BY exit_time DESC LIMIT ?",
+                        (sid, int(limit)),
+                    ).fetchall()
+                ]
             flows = [
                 dict(r)
                 for r in conn.execute(

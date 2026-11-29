@@ -21,7 +21,7 @@ import json
 import sqlite3
 import logging
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
 
 from app.data.historical_data_layer import get_db_path
@@ -353,20 +353,21 @@ class ConsensusScanner:
             }
 
         direction_upper = str(direction).upper()
+        day_open_ts = f"{now.strftime('%Y-%m-%d')} 09:15:00"
+        completed_15m_cutoff = (now - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
 
         # 1. 09:30 Anchor -> Opening Candle Range (ORB / Position in Range)
         if anchor_milestone == "09:30":
             try:
-                today_str = now.strftime("%Y-%m-%d")
                 conn = sqlite3.connect(get_db_path(), timeout=5.0)
                 cur = conn.cursor()
                 clean_sym = ticker if "." in ticker else f"{ticker}.NS"
                 cur.execute("""
                     SELECT open, high, low, close, volume 
                     FROM ohlcv 
-                    WHERE ticker = ? AND timeframe = '15m' AND date LIKE ?
+                    WHERE ticker = ? AND timeframe = '15m' AND date >= ? AND date <= ?
                     ORDER BY date ASC LIMIT 1
-                """, (clean_sym, f"{today_str}%"))
+                """, (clean_sym, day_open_ts, completed_15m_cutoff))
                 b0 = cur.fetchone()
                 conn.close()
 
@@ -415,16 +416,15 @@ class ConsensusScanner:
             # Fallback to local 15m OHLCV bars if live_open or live_vwap are not passed in
             if not live_open or not live_vwap or live_open <= 0 or live_vwap <= 0:
                 try:
-                    today_str = now.strftime("%Y-%m-%d")
                     conn = sqlite3.connect(get_db_path(), timeout=5.0)
                     cur = conn.cursor()
                     clean_sym = ticker if "." in ticker else f"{ticker}.NS"
                     cur.execute("""
                         SELECT open, high, low, close, volume 
                         FROM ohlcv 
-                        WHERE ticker = ? AND timeframe = '15m' AND date LIKE ?
+                        WHERE ticker = ? AND timeframe = '15m' AND date >= ? AND date <= ?
                         ORDER BY date ASC
-                    """, (clean_sym, f"{today_str}%"))
+                    """, (clean_sym, day_open_ts, completed_15m_cutoff))
                     bars = cur.fetchall()
                     conn.close()
                     if bars:
@@ -718,7 +718,24 @@ class ConsensusScanner:
                 if conn_tbl := _conn_fno.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_universe_cache'").fetchone():
                     _fno_universe_set = {str(r[0]).strip().upper() for r in _conn_fno.execute("SELECT symbol FROM fno_universe_cache").fetchall() if r[0]}
                 if _conn_fno.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fno_option_chain_cache'").fetchone():
-                    for r_fno in _conn_fno.execute("SELECT symbol, pcr, bias, buildup, max_pain FROM fno_option_chain_cache").fetchall():
+                    fno_cols = {c[1] for c in _conn_fno.execute("PRAGMA table_info(fno_option_chain_cache)").fetchall()}
+                    clauses = ["pcr IS NOT NULL"]
+                    sql_params = []
+                    if "freshness_state" in fno_cols:
+                        clauses.append("COALESCE(freshness_state, 'FRESH') NOT IN ('UNAVAILABLE', 'STALE')")
+                    if "fetched_at" in fno_cols:
+                        now_fno_dt = datetime.now()
+                        lookback_td = timedelta(minutes=45) if strat_upper == "INTRADAY" else timedelta(hours=24)
+                        min_fno_str = (now_fno_dt - lookback_td).strftime("%Y-%m-%d %H:%M:%S")
+                        now_fno_str = now_fno_dt.strftime("%Y-%m-%d %H:%M:%S")
+                        ts_expr = "REPLACE(substr(fetched_at, 1, 19), 'T', ' ')"
+                        clauses.append(f"{ts_expr} >= ? AND {ts_expr} <= ?")
+                        sql_params.extend([min_fno_str, now_fno_str])
+                    where_sql = " AND ".join(clauses)
+                    for r_fno in _conn_fno.execute(
+                        f"SELECT symbol, pcr, bias, buildup, max_pain FROM fno_option_chain_cache WHERE {where_sql}",
+                        tuple(sql_params),
+                    ).fetchall():
                         if r_fno[0]:
                             _fno_cache_map[str(r_fno[0]).strip().upper()] = {
                                 "pcr": r_fno[1], "bias": r_fno[2], "buildup": r_fno[3], "max_pain": r_fno[4]
@@ -1225,8 +1242,8 @@ class ConsensusScanner:
                         "details": {"confidence": l_score_pct}
                     })
 
-            # Sort results
-            unanimous_trades.sort(key=lambda x: x["composite_score"], reverse=True)
+            # Sort results (executable signals rank ahead of NON_FNO_SHORT_BLOCKED non-actionable rows)
+            unanimous_trades.sort(key=lambda x: (1 if x.get("is_actionable", True) else 0, x["composite_score"]), reverse=True)
             conflicting_trades.sort(key=lambda x: max(abs(x["qlib_score"]), x["legacy_confidence"]), reverse=True)
             qlib_solo.sort(key=lambda x: abs(x["score"]), reverse=True)
             legacy_solo.sort(key=lambda x: x["confidence"], reverse=True)

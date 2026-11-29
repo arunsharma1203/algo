@@ -76,8 +76,13 @@ class ConsensusV3Orchestrator:
                 pass
 
         with self._ro_conn() as ro_conn:
-            q_models = self.qlib_forecaster.ensure_models_ready(ro_conn)
-            l_art = self.legacy_estimator.ensure_ready(ro_conn)
+            if as_of_ts:
+                replay_day = str(as_of_ts).strip()[:10]
+                q_models = self.qlib_forecaster.ensure_models_ready(ro_conn, as_of_date=replay_day)
+                l_art = self.legacy_estimator.ensure_ready(ro_conn, as_of_date=replay_day)
+            else:
+                q_models = self.qlib_forecaster.ensure_models_ready(ro_conn)
+                l_art = self.legacy_estimator.ensure_ready(ro_conn)
 
             # Book 2: 15m Intraday Sniffer Snapshot -> Qlib -> Independent Legacy -> Consensus Arbiter
             t_b2 = time.time()
@@ -92,15 +97,15 @@ class ConsensusV3Orchestrator:
             )
             b2_ms = round((time.time() - t_b2) * 1000.0, 1)
 
-            # Refresh Book 1 Macro Shield & Rebalance Leaders (cached per calendar date + pre/post-15:30 session boundary + slot cap)
+            # Refresh Book 1 Macro Shield & Rebalance Leaders (cached per calendar date + pre/post-15:35 session boundary + slot cap)
             now_dt = datetime.now()
             today_str = (as_of_ts or now_iso)[:10]
             hm_eval = (as_of_ts[11:16] if (as_of_ts and len(as_of_ts) >= 16) else now_dt.strftime("%H:%M"))
             b1_slot_cap = round(float(acct["book1_slots"]["slot_cap_inr"]), 2)
-            b1_cache_key = (today_str, hm_eval >= "15:30", b1_slot_cap)
+            b1_cache_key = (today_str, hm_eval >= "15:35", b1_slot_cap)
 
             if as_of_ts is not None:
-                snap_b1 = BaselineEngine.build_book1_20d_snapshot(ro_conn, as_of_date=today_str)
+                snap_b1 = BaselineEngine.build_book1_20d_snapshot(ro_conn, as_of_date=as_of_ts)
                 self.qlib_forecaster.score_book1_snapshot(snap_b1, artifact=q_models["book1"])
                 b1_summary_for_run = ConsensusArbiter.arbitrate_book1_20d_rebalance(
                     snap_b1,
@@ -148,20 +153,26 @@ class ConsensusV3Orchestrator:
         reconcile_summary: Dict[str, Any] = {}
         book1_exec_summary: Dict[str, Any] = {}
         if reserve_arena_orders and as_of_ts is None:
-            reconcile_summary = self.bridge.reconcile_orders_and_positions()
-            hm_now = datetime.now().strftime("%H:%M")
+            sweep_now_dt = datetime.now()
+            reconcile_summary = self.bridge.reconcile_orders_and_positions(now_dt=sweep_now_dt)
+            hm_now = sweep_now_dt.strftime("%H:%M")
             if "09:15" <= hm_now <= "15:30" and self._last_book1_snapshot and self._last_book1_summary:
                 book1_exec_summary = self.bridge.execute_book1_scheduled_rebalance(
                     scored_snapshot=self._last_book1_snapshot,
                     arb_b1=self._last_book1_summary,
                     force=False,
+                    now_dt=sweep_now_dt,
                 )
             if arb_b2["approved_signals"]:
-                reserved_orders = self.bridge.reserve_book2_pending_limit_orders(arb_b2["approved_signals"])
+                reserved_orders = self.bridge.reserve_book2_pending_limit_orders(
+                    arb_b2["approved_signals"],
+                    now_dt=sweep_now_dt,
+                )
                 # When Live Bridge is armed in BOOK1_SWING_CNC_ONLY, keep evaluating Book-2 in parallel Paper Shadow!
                 if not reserved_orders and not self.bridge.simulation_mode and acct.get("execution_mode") == "BOOK1_SWING_CNC_ONLY":
                     self.bridge.reserve_book2_pending_limit_orders(
                         arb_b2["approved_signals"],
+                        now_dt=sweep_now_dt,
                         force_shadow_session=True,
                     )
 
@@ -195,7 +206,10 @@ class ConsensusV3Orchestrator:
         """Scores Book 1 (`20d` Cash `CNC` Core) and executes scheduled/forced rebalance in the Arena."""
         target_date = as_of_date or datetime.now().strftime("%Y-%m-%d")
         with self._ro_conn() as ro_conn:
-            q_models = self.qlib_forecaster.ensure_models_ready(ro_conn)
+            if as_of_date:
+                q_models = self.qlib_forecaster.ensure_models_ready(ro_conn, as_of_date=str(as_of_date)[:10])
+            else:
+                q_models = self.qlib_forecaster.ensure_models_ready(ro_conn)
             acct = self.bridge.get_arena_accounting()
             snap_b1 = BaselineEngine.build_book1_20d_snapshot(ro_conn, as_of_date=target_date)
             self.qlib_forecaster.score_book1_snapshot(snap_b1, artifact=q_models["book1"])
@@ -209,7 +223,7 @@ class ConsensusV3Orchestrator:
                 self._last_book1_summary = arb_b1
                 self._last_book1_cache_key = (
                     target_date,
-                    datetime.now().strftime("%H:%M") >= "15:30",
+                    datetime.now().strftime("%H:%M") >= "15:35",
                     round(float(acct["book1_slots"]["slot_cap_inr"]), 2),
                 )
 
@@ -260,7 +274,7 @@ class ConsensusV3Orchestrator:
                 self._last_book1_summary = arb_b1
                 self._last_book1_cache_key = (
                     target_date,
-                    datetime.now().strftime("%H:%M") >= "15:30",
+                    datetime.now().strftime("%H:%M") >= "15:35",
                     round(float(acct["book1_slots"]["slot_cap_inr"]), 2),
                 )
             deploy_res = self.bridge.deploy_midcycle_inflow_4gate(scored_snapshot=snap_b1, arb_b1=arb_b1)
@@ -454,23 +468,27 @@ class ConsensusV3Orchestrator:
 
         if b2_2b:
             net_2b = float(b2_2b.get("net_pnl_inr", 0.0))
+            pure_skill = float(cohort.get("pure_selection_skill_total_inr", 0.0))
+            vol_save = float(cohort.get("abstention_volume_saving_inr", 0.0))
+            p_val = cohort.get("permutation_p_value")
+            p_txt = f", p={p_val:.3f}" if isinstance(p_val, (int, float)) else ""
+            fmt_inr = lambda val: f"{'+₹' if val >= 0 else '-₹'}{abs(val):,.2f}"
             if net_2b > 0.0:
                 b2_gate_status = "ACTIVE_RETAINED"
                 b2_gate_reason = (
-                    f"Book 2 V3.1 OOS ({b2_aud.get('oos_sessions', 0)}d) positive +₹{net_2b:,.2f} "
-                    f"({b2_2b.get('trades', 0)} trades, {b2_2b.get('win_rate_pct', 0)}% win) with "
-                    f"+₹{float(cohort.get('legacy_incremental_lift_inr', 0.0)):,.2f} lift over Qlib Solo."
+                    f"Book 2 V3.1 OOS ({b2_aud.get('oos_sessions', 0)}d) positive {fmt_inr(net_2b)} "
+                    f"({b2_2b.get('trades', 0)} trades, {b2_2b.get('win_rate_pct', 0)}% win); "
+                    f"uncensored selection skill {fmt_inr(pure_skill)}{p_txt}, "
+                    f"volume reduction {fmt_inr(vol_save)}."
                 )
             else:
                 b2_gate_status = "PAPER_INCUBATION_LOSS_SHIELD"
                 b2_gate_reason = (
-                    f"Book 2 V3.1 ({b2_aud.get('oos_sessions', 0)}d OOS) finished near-breakeven "
-                    f"(-₹{abs(net_2b):,.2f}, {b2_2b.get('trades', 0)} trades, {b2_2b.get('win_rate_pct', 0)}% win), "
-                    f"delivering +₹{float(cohort.get('legacy_incremental_lift_inr', 0.0)):,.2f} loss-avoidance lift over "
-                    f"Qlib Solo (-₹{abs(float(b2_qsolo.get('net_pnl_inr', 0.0))):,.2f}) and 0-ML "
-                    f"(-₹{abs(float(b2_0ml.get('net_pnl_inr', 0.0))):,.2f}; abstained mean "
-                    f"-₹{abs(float(cohort.get('abstained_cohort_mean_pnl_inr', 0.0))):,.2f}/trade). "
-                    "Honest incubation gate retained."
+                    f"Book 2 V3.1 ({b2_aud.get('oos_sessions', 0)}d OOS) finished at "
+                    f"{fmt_inr(net_2b)} ({b2_2b.get('trades', 0)} trades, "
+                    f"{b2_2b.get('win_rate_pct', 0)}% win) vs Qlib Solo ({fmt_inr(float(b2_qsolo.get('net_pnl_inr', 0.0)))}). "
+                    f"Matched cohort: pure selection skill {fmt_inr(pure_skill)}{p_txt}, "
+                    f"volume reduction {fmt_inr(vol_save)}. Incubation gate retained."
                 )
         else:
             b2_gate_status = "PAPER_INCUBATION_LOSS_SHIELD"
@@ -482,6 +500,7 @@ class ConsensusV3Orchestrator:
             "scan_latency_ms": self._last_sweep_ms,
             "old_alpha158_stall_ms": 62400.0,
             "speedup_factor": round(62400.0 / max(10.0, self._last_sweep_ms or 250.0), 1),
+            "sim_vs_prod_execution_engine": b2_aud.get("sim_vs_prod_execution_engine", "ConsensusArenaExecutionBridge_EXACT"),
             "invariants": {
                 "future_perturbation_causal_immunity": True,
                 "pending_order_cash_reservation_bound": acct["cash_conservation_invariant_ok"],
@@ -497,11 +516,12 @@ class ConsensusV3Orchestrator:
             },
             "book1_legacy_incremental_value_gate": {
                 "status": "SHADOW_ONLY_DEMOTED",
-                "reason": "Qlib 20d 5-Factor Ridge + Exposure Shield (+10.16% 471d Lockbox / +6.08% Forward) retained; 9-Factor and Legacy Book 1 remain SHADOW_ONLY.",
+                "reason": "Qlib 20d 5-Factor Ridge + Exposure Shield (Exact Production Bridge) retained; 9-Factor and Legacy Book 1 remain SHADOW_ONLY.",
             },
             "book2_legacy_incremental_value_gate": {
                 "status": b2_gate_status,
                 "reason": b2_gate_reason,
+                "matched_cohort_decomposition": cohort,
             },
             "model_provenance": prov,
             "v3_1_validation_provenance": {
@@ -516,6 +536,7 @@ class ConsensusV3Orchestrator:
                 "legacy_feature_split_counts": l2_art.get("feature_split_counts", {}),
                 "book1_n_trials_logged": b1_aud.get("n_trials_logged"),
                 "book2_n_trials_logged": b2_aud.get("n_trials_logged"),
+                "sim_vs_prod_execution_engine": b2_aud.get("sim_vs_prod_execution_engine"),
                 "enable_orb30_rs_continuation": ConsensusArbiter.ENABLE_ORB30_RS_CONTINUATION,
                 "enable_regime_gated_pdl_long": ConsensusArbiter.ENABLE_REGIME_GATED_PDL_LONG,
                 "book2_oos_window": b2_aud.get("oos_window"),

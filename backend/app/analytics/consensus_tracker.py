@@ -56,9 +56,21 @@ class ConsensusTracker:
                     exit_time TEXT,
                     source TEXT DEFAULT 'CONSENSUS_DAEMON',
                     position_type TEXT DEFAULT 'NOT_A_POSITION',
-                    details_json TEXT
+                    details_json TEXT,
+                    gross_profit_pct REAL,
+                    net_profit_pct REAL,
+                    cost_bps REAL
                 );
             """)
+            for col_name, col_def in (
+                ("gross_profit_pct", "REAL"),
+                ("net_profit_pct", "REAL"),
+                ("cost_bps", "REAL"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE consensus_trade_history ADD COLUMN {col_name} {col_def}")
+                except sqlite3.OperationalError:
+                    pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_cth_status ON consensus_trade_history(status);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_cth_timestamp ON consensus_trade_history(timestamp);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_cth_ticker_date ON consensus_trade_history(ticker, timestamp);")
@@ -101,11 +113,83 @@ class ConsensusTracker:
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_qlib_virtual_status_time ON qlib_virtual_recommendations(status, timestamp);")
             except Exception:
                 pass
+
+            # Backfill legacy CLOSED consensus rows with net-of-cost return (`profit_pct = net_profit_pct`)
+            pending_backfill = conn.execute(
+                """
+                SELECT id, entry_price, exit_price, direction, strategy, profit_pct, details_json
+                FROM consensus_trade_history
+                WHERE status = 'CLOSED' AND net_profit_pct IS NULL
+                """
+            ).fetchall()
+            if pending_backfill:
+                for bid, b_en, b_ex, b_dir, b_strat, b_p, b_det in pending_backfill:
+                    if b_en and b_ex and float(b_en) > 0.0 and float(b_ex) > 0.0:
+                        g_pct, n_pct, c_bps = cls.compute_trade_net_and_gross_pct(
+                            float(b_en), float(b_ex), str(b_dir or "BUY"), str(b_strat or "INTRADAY")
+                        )
+                    else:
+                        g_pct = round(float(b_p or 0.0), 4)
+                        c_bps = 32.0 if str(b_strat or "").upper() == "SWING" else 18.0
+                        n_pct = round(g_pct - c_bps / 100.0, 4)
+                    det_json_new = b_det
+                    try:
+                        det_obj = json.loads(b_det) if b_det else {}
+                        if isinstance(det_obj, dict):
+                            det_obj["gross_profit_pct"] = round(g_pct, 2)
+                            det_obj["net_profit_pct"] = round(n_pct, 2)
+                            det_obj["cost_bps"] = c_bps
+                            det_json_new = json.dumps(det_obj)
+                    except Exception:
+                        pass
+                    conn.execute(
+                        """
+                        UPDATE consensus_trade_history
+                        SET gross_profit_pct = ?, net_profit_pct = ?, cost_bps = ?, profit_pct = ?, details_json = ?
+                        WHERE id = ?
+                        """,
+                        (g_pct, n_pct, c_bps, round(n_pct, 2), det_json_new, bid),
+                    )
             conn.commit()
             cls._schema_initialized = True
         finally:
             if should_close:
                 conn.close()
+
+    @classmethod
+    def compute_trade_net_and_gross_pct(
+        cls,
+        entry_price: float,
+        exit_price: float,
+        direction: str,
+        strategy: str = "INTRADAY",
+    ) -> Tuple[float, float, float]:
+        """
+        Computes deterministic `(gross_profit_pct, net_profit_pct, cost_bps)` strictly using
+        canonical `compute_nse_cnc_charges` (`SWING`) / `compute_nse_mis_charges` (`INTRADAY`)
+        on a standard ₹50,000 position notional.
+        """
+        entry = float(entry_price or 0.0)
+        ex = float(exit_price or 0.0)
+        if entry <= 0.0 or ex <= 0.0:
+            return 0.0, 0.0, 0.0
+        is_buy = str(direction or "BUY").upper() in ("BUY", "LONG", "BULLISH")
+        gross_pct = ((ex - entry) / entry * 100.0) if is_buy else ((entry - ex) / entry * 100.0)
+        cost_bps = 0.0
+        try:
+            from app.analytics.consensus_v3.math_and_costs import compute_nse_cnc_charges, compute_nse_mis_charges
+            std_shares = max(1, int(50000.0 // max(1.0, entry)))
+            strat_up = str(strategy or "INTRADAY").upper()
+            charges = (
+                compute_nse_cnc_charges(entry, ex, std_shares)
+                if strat_up == "SWING"
+                else compute_nse_mis_charges(entry, ex, std_shares, direction=direction, passive_entry=False)
+            )
+            cost_bps = float(charges.get("total_cost_bps", 0.0))
+        except Exception:
+            cost_bps = 32.0 if str(strategy or "").upper() == "SWING" else 18.0
+        net_pct = round(gross_pct - (cost_bps / 100.0), 4)
+        return round(gross_pct, 4), net_pct, round(cost_bps, 2)
 
     @classmethod
     def log_shadow_candidates(
@@ -637,37 +721,29 @@ class ConsensusTracker:
                     logger.info(f"[ConsensusTracker] Point-in-time ratcheted SL to Breakeven ₹{sl} for trade #{tid} ({ticker})")
 
                 if outcome and exit_price is not None:
-                    gross_pnl_pct = round(((exit_price - entry) / entry * 100.0) if direction == "BUY" else ((entry - exit_price) / entry * 100.0), 2)
-                    net_pnl_pct = gross_pnl_pct
-                    try:
-                        from app.analytics.consensus_v3.math_and_costs import compute_nse_cnc_charges, compute_nse_mis_charges
-                        std_shares = max(1, int(50000.0 // max(1.0, entry)))
-                        charges = (
-                            compute_nse_cnc_charges(entry, exit_price, std_shares)
-                            if strat == "SWING"
-                            else compute_nse_mis_charges(entry, exit_price, std_shares, direction=direction, passive_entry=False)
-                        )
-                        net_pnl_pct = round(gross_pnl_pct - float(charges.get("total_cost_bps", 0.0)) / 100.0, 2)
-                    except Exception:
-                        pass
-                    pnl_pct = gross_pnl_pct
+                    gross_pnl_pct, net_pnl_pct, cost_bps = cls.compute_trade_net_and_gross_pct(
+                        entry, exit_price, direction, strat
+                    )
+                    pnl_pct = round(net_pnl_pct, 2)
                     cur.execute("""
                         UPDATE consensus_trade_history
-                        SET status = 'CLOSED', outcome = ?, exit_price = ?, profit_pct = ?, exit_time = ?
+                        SET status = 'CLOSED', outcome = ?, exit_price = ?, profit_pct = ?,
+                            gross_profit_pct = ?, net_profit_pct = ?, cost_bps = ?, exit_time = ?
                         WHERE id = ?
-                    """, (outcome, exit_price, pnl_pct, now_str, tid))
+                    """, (outcome, exit_price, pnl_pct, gross_pnl_pct, net_pnl_pct, cost_bps, now_str, tid))
                     try:
                         det_row = cur.execute("SELECT details_json FROM consensus_trade_history WHERE id = ?", (tid,)).fetchone()
                         det_obj = json.loads(det_row[0]) if (det_row and det_row[0]) else {}
                         if isinstance(det_obj, dict):
-                            det_obj["gross_profit_pct"] = gross_pnl_pct
-                            det_obj["net_profit_pct"] = net_pnl_pct
+                            det_obj["gross_profit_pct"] = round(gross_pnl_pct, 2)
+                            det_obj["net_profit_pct"] = round(net_pnl_pct, 2)
+                            det_obj["cost_bps"] = cost_bps
                             cur.execute("UPDATE consensus_trade_history SET details_json = ? WHERE id = ?", (json.dumps(det_obj), tid))
                     except Exception:
                         pass
                     conn.commit()
 
-                    # Also update mirrored record in ml_trade_history
+                    # Also update mirrored record in ml_trade_history with net-of-cost profit_pct
                     try:
                         cur.execute("""
                             UPDATE ml_trade_history
@@ -679,7 +755,7 @@ class ConsensusTracker:
                         pass
 
                     reconciled_count += 1
-                    logger.info(f"[ConsensusTracker] Reconciled trade #{tid} ({ticker}): {outcome} with PnL {pnl_pct}%")
+                    logger.info(f"[ConsensusTracker] Reconciled trade #{tid} ({ticker}): {outcome} with Net PnL {pnl_pct}% (Gross {round(gross_pnl_pct, 2)}%)")
 
             if reconciled_count > 0:
                 try:
@@ -702,8 +778,10 @@ class ConsensusTracker:
         try:
             cur = conn.cursor()
             cur.execute("""
-                SELECT id, timestamp, ticker, direction, entry_price, exit_price, outcome, profit_pct, composite_score,
-                       stop_loss, target_price, qlib_score, legacy_score, risk_reward_ratio, details_json
+                SELECT id, timestamp, ticker, direction, entry_price, exit_price, outcome,
+                       COALESCE(net_profit_pct, profit_pct) AS net_p, composite_score,
+                       stop_loss, target_price, qlib_score, legacy_score, risk_reward_ratio, details_json,
+                       COALESCE(gross_profit_pct, profit_pct) AS gross_p, cost_bps
                 FROM consensus_trade_history
                 WHERE status = 'CLOSED' AND outcome IS NOT NULL
                 ORDER BY timestamp ASC
@@ -807,17 +885,24 @@ class ConsensusTracker:
                     "squared_off": 0,
                     "avg_profit_pct": 0.0,
                     "total_profit_pct": 0.0,
+                    "avg_gross_profit_pct": 0.0,
+                    "total_gross_profit_pct": 0.0,
+                    "total_cost_drag_pct": 0.0,
+                    "cost_aware_net": True,
                     "cumulative_series": [],
                     "trades": []
                 }
 
-            wins = sum(1 for r in rows if float(r[7] or 0.0) > 0)
-            sls = sum(1 for r in rows if float(r[7] or 0.0) < 0)
-            sqs = sum(1 for r in rows if float(r[7] or 0.0) == 0.0)
-
             pnls = [float(r[7] or 0.0) for r in rows]
+            gross_pnls = [float(r[15] if len(r) > 15 and r[15] is not None else (r[7] or 0.0)) for r in rows]
+            wins = sum(1 for p in pnls if p > 0)
+            sls = sum(1 for p in pnls if p < 0)
+            sqs = sum(1 for p in pnls if p == 0.0)
+
             avg_pnl = round(sum(pnls) / total_trades, 2)
             total_pnl = round(sum(pnls), 2)
+            avg_gross = round(sum(gross_pnls) / total_trades, 2)
+            total_gross = round(sum(gross_pnls), 2)
             win_rate = round((wins / total_trades) * 100.0, 1)
 
             cum = 0.0
@@ -825,7 +910,8 @@ class ConsensusTracker:
             trade_list = []
 
             for r in rows:
-                pnl = float(r[7] or 0.0)
+                pnl = round(float(r[7] or 0.0), 2)
+                g_pnl = round(float(r[15] if len(r) > 15 and r[15] is not None else pnl), 2)
                 cum = round(cum + pnl, 2)
                 cum_series.append({
                     "date": r[1][:10],
@@ -842,6 +928,9 @@ class ConsensusTracker:
                     "exit_price": r[5],
                     "outcome": r[6],
                     "profit_pct": pnl,
+                    "net_profit_pct": pnl,
+                    "gross_profit_pct": g_pnl,
+                    "cost_bps": float(r[16]) if len(r) > 16 and r[16] is not None else None,
                     "score": r[8]
                 }
                 if len(r) > 14 and r[14]:
@@ -864,6 +953,10 @@ class ConsensusTracker:
                 "squared_off": sqs,
                 "avg_profit_pct": avg_pnl,
                 "total_profit_pct": total_pnl,
+                "avg_gross_profit_pct": avg_gross,
+                "total_gross_profit_pct": total_gross,
+                "total_cost_drag_pct": round(total_gross - total_pnl, 2),
+                "cost_aware_net": True,
                 "cumulative_series": cum_series,
                 "trades": list(reversed(trade_list))[:20]
             }
@@ -936,10 +1029,13 @@ class ConsensusTracker:
                     if ltp > 0:
                         d["current_price"] = ltp
                         entry = float(d.get("entry_price") or 1.0)
-                        if d.get("direction") == "BUY":
-                            d["profit_pct"] = round(((ltp - entry) / entry) * 100.0, 2)
-                        else:
-                            d["profit_pct"] = round(((entry - ltp) / entry) * 100.0, 2)
+                        g_pct, n_pct, c_bps = cls.compute_trade_net_and_gross_pct(
+                            entry, ltp, str(d.get("direction") or "BUY"), str(d.get("strategy") or "INTRADAY")
+                        )
+                        d["gross_profit_pct"] = round(g_pct, 2)
+                        d["net_profit_pct"] = round(n_pct, 2)
+                        d["cost_bps"] = c_bps
+                        d["profit_pct"] = round(n_pct, 2)
                     else:
                         d["current_price"] = d.get("entry_price")
 
@@ -1004,70 +1100,93 @@ class ConsensusTracker:
 
             cutoff_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d") if days > 0 else "1970-01-01"
 
-            # 1. Consensus Trades
+            # 1. Consensus Trades (authoritative cost-aware net_profit_pct)
             cur.execute("""
-                SELECT id, timestamp, ticker, direction, entry_price, exit_price, outcome, profit_pct, composite_score
+                SELECT id, timestamp, ticker, direction, entry_price, exit_price, outcome,
+                       COALESCE(net_profit_pct, profit_pct) AS net_p, composite_score, strategy
                 FROM consensus_trade_history
                 WHERE status = 'CLOSED' AND outcome IS NOT NULL AND timestamp >= ?
                 ORDER BY timestamp ASC
             """, (cutoff_date,))
-            c_rows = [
-                {
+            c_rows = []
+            for r in cur.fetchall():
+                en_f, ex_f = float(r[4] or 0.0), float(r[5] or 0.0)
+                p_val = float(r[7] or 0.0)
+                if r[7] is None and en_f > 0 and ex_f > 0:
+                    _, p_val, _ = cls.compute_trade_net_and_gross_pct(en_f, ex_f, str(r[3] or "BUY"), str(r[9] or "INTRADAY"))
+                c_rows.append({
                     "id": r[0], "timestamp": r[1], "ticker": r[2], "direction": r[3],
-                    "entry": r[4], "exit": r[5], "outcome": r[6], "profit_pct": float(r[7] or 0.0),
+                    "entry": r[4], "exit": r[5], "outcome": r[6], "profit_pct": round(p_val, 2),
                     "score": r[8], "engine": "CONSENSUS"
-                } for r in cur.fetchall()
-            ]
+                })
 
-            # 2. Legacy Trades
-            cur.execute("""
-                SELECT id, timestamp, ticker, direction, entry, exit_price, outcome, profit_pct, confidence
+            # 2. Legacy Trades (apples-to-apples net-of-cost return)
+            ml_cols = {c[1] for c in cur.execute("PRAGMA table_info(ml_trade_history)").fetchall()}
+            tt_sel = "trade_type" if "trade_type" in ml_cols else "'INTRADAY' AS trade_type"
+            cur.execute(f"""
+                SELECT id, timestamp, ticker, direction, entry, exit_price, outcome, profit_pct, confidence, {tt_sel}
                 FROM ml_trade_history
                 WHERE (engine IS NULL OR engine = 'LEGACY' OR engine = '') 
                   AND status = 'CLOSED' AND outcome IS NOT NULL AND timestamp >= ?
                 ORDER BY timestamp ASC
             """, (cutoff_date,))
-            l_rows = [
-                {
+            l_rows = []
+            for r in cur.fetchall():
+                en_f, ex_f = float(r[4] or 0.0), float(r[5] or 0.0)
+                t_type = str(r[9] or "INTRADAY")
+                if en_f > 0 and ex_f > 0:
+                    _, p_val, _ = cls.compute_trade_net_and_gross_pct(en_f, ex_f, str(r[3] or "BUY"), t_type)
+                else:
+                    p_val = float(r[7] or 0.0) - (0.32 if t_type.upper() == "SWING" else 0.18)
+                l_rows.append({
                     "id": r[0], "timestamp": r[1], "ticker": r[2], "direction": r[3],
-                    "entry": r[4], "exit": r[5], "outcome": r[6], "profit_pct": float(r[7] or 0.0),
+                    "entry": r[4], "exit": r[5], "outcome": r[6], "profit_pct": round(p_val, 2),
                     "score": r[8], "engine": "LEGACY"
-                } for r in cur.fetchall()
-            ]
+                })
 
-            # 3. Qlib Trades
+            # 3. Qlib Trades (apples-to-apples net-of-cost return)
             q_rows = []
             try:
                 cur.execute("""
-                    SELECT id, timestamp, ticker, direction, entry_price, exit_price, outcome, pnl_pct, confidence
+                    SELECT id, timestamp, ticker, direction, entry_price, exit_price, outcome, pnl_pct, confidence, strategy
                     FROM qlib_virtual_recommendations
                     WHERE status = 'CLOSED' AND outcome IS NOT NULL AND timestamp >= ?
                     ORDER BY timestamp ASC
                 """, (cutoff_date,))
-                q_rows = [
-                    {
+                for r in cur.fetchall():
+                    en_f, ex_f = float(r[4] or 0.0), float(r[5] or 0.0)
+                    q_strat = str(r[9] or "INTRADAY")
+                    if en_f > 0 and ex_f > 0:
+                        _, p_val, _ = cls.compute_trade_net_and_gross_pct(en_f, ex_f, str(r[3] or "BUY"), q_strat)
+                    else:
+                        p_val = float(r[7] or 0.0) - (0.32 if q_strat.upper() == "SWING" else 0.18)
+                    q_rows.append({
                         "id": r[0], "timestamp": r[1], "ticker": r[2], "direction": r[3],
-                        "entry": r[4], "exit": r[5], "outcome": r[6], "profit_pct": float(r[7] or 0.0),
+                        "entry": r[4], "exit": r[5], "outcome": r[6], "profit_pct": round(p_val, 2),
                         "score": r[8], "engine": "QLIB"
-                    } for r in cur.fetchall()
-                ]
+                    })
             except Exception:
                 pass
 
             if not q_rows:
-                cur.execute("""
-                    SELECT id, timestamp, ticker, direction, entry, exit_price, outcome, profit_pct, confidence
+                cur.execute(f"""
+                    SELECT id, timestamp, ticker, direction, entry, exit_price, outcome, profit_pct, confidence, {tt_sel}
                     FROM ml_trade_history
                     WHERE engine = 'QLIB' AND status = 'CLOSED' AND outcome IS NOT NULL AND timestamp >= ?
                     ORDER BY timestamp ASC
                 """, (cutoff_date,))
-                q_rows = [
-                    {
+                for r in cur.fetchall():
+                    en_f, ex_f = float(r[4] or 0.0), float(r[5] or 0.0)
+                    q_strat = str(r[9] or "INTRADAY")
+                    if en_f > 0 and ex_f > 0:
+                        _, p_val, _ = cls.compute_trade_net_and_gross_pct(en_f, ex_f, str(r[3] or "BUY"), q_strat)
+                    else:
+                        p_val = float(r[7] or 0.0) - (0.32 if q_strat.upper() == "SWING" else 0.18)
+                    q_rows.append({
                         "id": r[0], "timestamp": r[1], "ticker": r[2], "direction": r[3],
-                        "entry": r[4], "exit": r[5], "outcome": r[6], "profit_pct": float(r[7] or 0.0),
+                        "entry": r[4], "exit": r[5], "outcome": r[6], "profit_pct": round(p_val, 2),
                         "score": r[8], "engine": "QLIB"
-                    } for r in cur.fetchall()
-                ]
+                    })
 
             if filter_mode == "HIGHEST_CONFLUENCE_ONLY":
                 def _pick_top_per_scan(rows):

@@ -3,7 +3,7 @@ import sqlite3
 import time
 import logging
 import random
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List
 
 try:
@@ -17,10 +17,71 @@ logger = logging.getLogger(__name__)
 
 _FNO_CACHE = {
     'data': {},
-    'timestamp': 0
+    'timestamps': {},
+    'timestamp': 0,
 }
 _FNO_CONTRACT_EXPIRY_CACHE: Dict[str, Any] = {}
-_FNO_CACHE_TTL = 180  # 3 minutes cache
+_FNO_CACHE_TTL = 180  # 3 minutes fresh cache
+_FNO_MAX_DELAYED_TTL = 900  # 15 minutes max delayed fallback; never masquerade as live
+
+
+def _now_ist_naive() -> datetime:
+    """Returns current IST wall-clock datetime (timezone-naive) safely on any host TZ."""
+    return (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).replace(tzinfo=None)
+
+
+def normalize_ist_ts(val: Any) -> str:
+    """Normalizes ISO/SQLite IST timestamp strings (`T`, TZ offsets, fractional secs) to `YYYY-MM-DD HH:MM:SS`."""
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if not s:
+        return ""
+    # Strip trailing timezone offset or Z if present
+    if "+" in s[10:]:
+        s = s[: s.find("+", 10)]
+    elif "Z" in s[10:]:
+        s = s[: s.find("Z", 10)]
+    s = s.replace("T", " ").split(".")[0].strip()
+    if len(s) == 10:
+        return f"{s} 00:00:00"
+    if len(s) == 16:
+        return f"{s}:00"
+    if len(s) >= 19:
+        cand = s[:19]
+        try:
+            datetime.strptime(cand, "%Y-%m-%d %H:%M:%S")
+            return cand
+        except ValueError:
+            return ""
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return ""
+
+
+def is_fno_cache_row_fresh(
+    fetched_at: Any,
+    decision_ts: Any,
+    max_age_seconds: int = 1800,
+    freshness_state: Optional[str] = None,
+) -> bool:
+    """Validates canonical normalized dual timestamp bounds (`decision_ts - max_age <= fetched_at <= decision_ts`)."""
+    if freshness_state is not None:
+        st = str(freshness_state).strip().upper()
+        if st in ("UNAVAILABLE", "STALE", "ERROR"):
+            return False
+    f_norm = normalize_ist_ts(fetched_at)
+    d_norm = normalize_ist_ts(decision_ts)
+    if not f_norm or not d_norm:
+        return False
+    try:
+        f_dt = datetime.strptime(f_norm, "%Y-%m-%d %H:%M:%S")
+        d_dt = datetime.strptime(d_norm, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    min_dt = d_dt - timedelta(seconds=max(0, int(max_age_seconds)))
+    return min_dt <= f_dt <= d_dt
 
 _UPSTOX_INDEX_KEY_MAP = {
     "NIFTY": "NSE_INDEX|Nifty 50",
@@ -51,8 +112,10 @@ def _persist_fno_cache_row(parsed: Dict[str, Any], source: str = "upstox") -> No
             ).fetchone()
             if not tbl:
                 return
-            now_iso = datetime.now().isoformat()
+            now_str = _now_ist_naive().strftime("%Y-%m-%d %H:%M:%S")
             epoch_now = time.time()
+            is_fresh = str(parsed.get("status") or "").lower() == "live" and parsed.get("pcr") is not None
+            fresh_state = "FRESH" if is_fresh else "UNAVAILABLE"
             conn.execute(
                 """
                 INSERT OR REPLACE INTO fno_option_chain_cache (
@@ -60,7 +123,7 @@ def _persist_fno_cache_row(parsed: Dict[str, Any], source: str = "upstox") -> No
                     selected_expiry, expiry_dates, atm_strike, call_walls, put_walls,
                     buildup, fetched_at, epoch_fetched, freshness_state, source,
                     http_error, is_live_nse, raw_payload
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE', ?, NULL, ?, NULL)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)
                 """,
                 (
                     parsed.get("symbol"),
@@ -75,8 +138,9 @@ def _persist_fno_cache_row(parsed: Dict[str, Any], source: str = "upstox") -> No
                     json.dumps(parsed.get("call_walls") or []),
                     json.dumps(parsed.get("put_walls") or []),
                     parsed.get("buildup"),
-                    now_iso,
+                    now_str,
                     epoch_now,
+                    fresh_state,
                     source,
                     1 if parsed.get("is_live_nse") else 0,
                 ),
@@ -331,15 +395,21 @@ def fetch_nse_option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None) 
     epoch_now = time.time()
     clean_sym = symbol.replace(".NS", "").replace(".BO", "").strip().upper()
     cache_key = f"{clean_sym}_{expiry or 'nearest'}"
-    
-    # 1. Check cache
-    if cache_key in _FNO_CACHE['data'] and (epoch_now - _FNO_CACHE['timestamp']) < _FNO_CACHE_TTL:
-        return _FNO_CACHE['data'][cache_key]
+    ts_map = _FNO_CACHE.setdefault('timestamps', {})
+    if not _FNO_CACHE.get('data') or _FNO_CACHE.get('timestamp', 0) == 0:
+        ts_map.clear()
+
+    # 1. Check per-symbol TTL cache
+    cached_payload = _FNO_CACHE['data'].get(cache_key)
+    cached_ts = float(ts_map.get(cache_key, 0.0) or 0.0)
+    if cached_payload and cached_ts > 0.0 and (epoch_now - cached_ts) < _FNO_CACHE_TTL:
+        return dict(cached_payload)
 
     # 1b. Primary live source: Upstox authenticated /option/chain API
     upstox_parsed = _fetch_upstox_option_chain(clean_sym, expiry=expiry)
     if upstox_parsed:
         _FNO_CACHE['data'][cache_key] = upstox_parsed
+        ts_map[cache_key] = epoch_now
         _FNO_CACHE['timestamp'] = epoch_now
         return upstox_parsed
 
@@ -355,9 +425,9 @@ def fetch_nse_option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None) 
         "Sec-Fetch-Site": "same-origin"
     }
 
-    session = _create_nse_session()
-
     try:
+        session = _create_nse_session()
+
         # Warmup session with landing pages to establish valid Akamai/Cloudflare cookies
         session.get("https://www.nseindia.com", timeout=5.0)
         session.get("https://www.nseindia.com/option-chain", timeout=5.0)
@@ -390,20 +460,33 @@ def fetch_nse_option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None) 
             raw_data = res.json()
             parsed = parse_option_chain_data(raw_data, clean_sym, expiry_dates, target_expiry)
             _FNO_CACHE['data'][cache_key] = parsed
+            ts_map[cache_key] = epoch_now
             _FNO_CACHE['timestamp'] = epoch_now
+            if str(parsed.get("status") or "").lower() == "live" and parsed.get("pcr") is not None:
+                _persist_fno_cache_row(parsed, source="nse")
             return parsed
 
     except Exception as e:
         logger.warning(f"NSE Option Chain live fetch note for {clean_sym}: {e}")
 
-    # Fallback to previously cached entry if available
-    if cache_key in _FNO_CACHE['data']:
-        return _FNO_CACHE['data'][cache_key]
+    # Honest delayed fallback strictly bounded by `_FNO_MAX_DELAYED_TTL` (never masquerading as live)
+    if cached_payload and cached_ts > 0.0 and (epoch_now - cached_ts) <= _FNO_MAX_DELAYED_TTL:
+        delayed = dict(cached_payload)
+        delayed["status"] = "delayed"
+        delayed["freshness_state"] = "DELAYED"
+        delayed["is_live_nse"] = False
+        delayed["cache_age_sec"] = round(epoch_now - cached_ts, 1)
+        return delayed
+
+    # Evict stale in-memory entry beyond `_FNO_MAX_DELAYED_TTL` and fail closed
+    _FNO_CACHE['data'].pop(cache_key, None)
+    ts_map.pop(cache_key, None)
 
     # Clean fail-closed payload without fabricated values
     return {
         "symbol": clean_sym,
         "status": "unavailable",
+        "freshness_state": "STALE" if cached_payload else "UNAVAILABLE",
         "underlying_price": None,
         "pcr": None,
         "pcr_sentiment": "Option Chain Offline / Unavailable",

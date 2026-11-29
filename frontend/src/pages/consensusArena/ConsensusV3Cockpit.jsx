@@ -1218,7 +1218,7 @@ export default function ConsensusV3Cockpit() {
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 font-mono">
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
                   <div className="font-sans font-bold text-slate-800">
-                    Book 1 • {perfData.v3_1_upgraded_benchmarks.book1_audit.selected_champion} (471d Lockbox + 37d Fwd)
+                    Book 1 • {perfData.v3_1_upgraded_benchmarks.book1_audit.selected_champion} ({perfData.v3_1_upgraded_benchmarks.book1_audit.lockbox_2025_2026?.ew_benchmark?.days ?? 467}d Lockbox + {perfData.v3_1_upgraded_benchmarks.book1_audit.post_sept_forward_2026?.ew_benchmark?.days ?? 33}d Fwd)
                   </div>
                   <div>
                     Lockbox 5F Shrunk: {formatPercent(perfData.v3_1_upgraded_benchmarks.book1_audit.lockbox_2025_2026?.v3_1_5f_shrunk_l2_3000?.ret_pct)}{' '}
@@ -1253,11 +1253,26 @@ export default function ConsensusV3Cockpit() {
                     • 0-ML:{' '}
                     {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.strategies?.['0ML_PDH_SWEEP_SHORT']?.net_pnl_inr)}
                   </div>
-                  <div className="text-emerald-700">
-                    Legacy Loss-Avoidance Lift:{' '}
-                    {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.legacy_incremental_lift_inr)}{' '}
-                    (Abstained mean{' '}
-                    {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.abstained_cohort_mean_pnl_inr)})
+                  <div className="space-y-0.5">
+                    <div
+                      className={
+                        (perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.pure_selection_skill_total_inr ?? 0) > 0
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }
+                    >
+                      Pure Selection Skill (Matched Ω_qlib):{' '}
+                      {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.pure_selection_skill_total_inr)}{' '}
+                      ({perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.approved_candidates_k ?? '—'}/
+                      {perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.uncensored_qlib_candidates_n ?? '—'} • p=
+                      {perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.permutation_p_value ?? '—'})
+                    </div>
+                    <div className="text-slate-600">
+                      Vol Reduction:{' '}
+                      {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.abstention_volume_saving_inr)}{' '}
+                      • Portfolio Δ vs Qlib Solo:{' '}
+                      {formatSignedINR(perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.stateful_portfolio_delta_vs_qlib_inr ?? perfData.v3_1_upgraded_benchmarks.book2_audit?.matched_cohort_decomposition?.legacy_incremental_lift_inr)}
+                    </div>
                   </div>
                 </div>
               </div>

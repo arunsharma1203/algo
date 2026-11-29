@@ -37,7 +37,11 @@ def _seed_synthetic_fno_db(db_path: str, corrupt_after: str = None) -> None:
 
     base_dt = datetime(2026, 10, 1)
     day_list = [(base_dt + timedelta(days=k)).strftime("%Y-%m-%d") for k in range(22)]
-    hms = ["09:15", "09:30", "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15", "11:30", "12:00", "12:30", "13:00", "14:00", "14:45", "15:00", "15:15"]
+    hms = [
+        "09:15", "09:30", "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15",
+        "11:30", "11:45", "12:00", "12:15", "12:30", "12:45", "13:00", "13:15", "13:30",
+        "13:45", "14:00", "14:15", "14:30", "14:45", "15:00", "15:15",
+    ]
 
     rows = []
     for idx_t, sym in enumerate(tickers):
@@ -46,7 +50,7 @@ def _seed_synthetic_fno_db(db_path: str, corrupt_after: str = None) -> None:
             mult = 4.2 if (corrupt_after and d_s > corrupt_after) else 1.0
             for bi, hm in enumerate(hms):
                 # On day 18 at 10:15, make FNO01..FNO06 sweep PDH and close bearish!
-                bo = (px + (bi * 0.4) + (di % 3) * 1.2) * mult
+                bo = (px + (bi * 0.25) + (di % 3) * 1.2) * mult
                 bh = bo * 1.012
                 bl = bo * 0.992
                 bc = bo * 1.001
@@ -199,9 +203,9 @@ class TestConsensusV3SixLayerInvariants(unittest.TestCase):
                 self.assertEqual(q_art1["artifact_sha256"], q_art2["artifact_sha256"])
                 self.assertEqual(l_art1["artifact_sha256"], l_art2["artifact_sha256"])
 
-                # Snapshot & Arbitration on 2026-10-19 10:15:00 MUST be bit-for-bit identical despite 4.2x future corruption!
-                s1 = BaselineEngine.build_book2_15m_snapshot(c1, as_of_ts="2026-10-19 10:15:00")
-                s2 = BaselineEngine.build_book2_15m_snapshot(c2, as_of_ts="2026-10-19 10:15:00")
+                # Snapshot & Arbitration on 2026-10-19 10:30:00 (after 10:15 bar completed) MUST be bit-for-bit identical despite 4.2x future corruption!
+                s1 = BaselineEngine.build_book2_15m_snapshot(c1, as_of_ts="2026-10-19 10:30:00")
+                s2 = BaselineEngine.build_book2_15m_snapshot(c2, as_of_ts="2026-10-19 10:30:00")
                 qf1.score_book2_snapshot(s1, artifact=q_art1)
                 qf2.score_book2_snapshot(s2, artifact=q_art2)
                 a1 = ConsensusArbiter.arbitrate_book2_15m_sniffer(s1, lf1, l_art1)
