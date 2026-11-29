@@ -168,8 +168,12 @@ class ConsensusV3Orchestrator:
                     arb_b2["approved_signals"],
                     now_dt=sweep_now_dt,
                 )
-                # When Live Bridge is armed in BOOK1_SWING_CNC_ONLY, keep evaluating Book-2 in parallel Paper Shadow!
-                if not reserved_orders and not self.bridge.simulation_mode and acct.get("execution_mode") == "BOOK1_SWING_CNC_ONLY":
+                # Keep evaluating Book-2 in parallel Paper Shadow when BOOK1_SWING_CNC_ONLY is selected
+                # OR when Live Bridge is armed but Book-2 MIS is blocked by PAPER_INCUBATION_LOSS_SHIELD.
+                if not reserved_orders and (
+                    acct.get("execution_mode") == "BOOK1_SWING_CNC_ONLY"
+                    or not self.bridge.simulation_mode
+                ):
                     self.bridge.reserve_book2_pending_limit_orders(
                         arb_b2["approved_signals"],
                         now_dt=sweep_now_dt,

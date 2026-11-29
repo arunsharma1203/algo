@@ -64,7 +64,7 @@ export default function ConsensusV3Cockpit() {
   const [armActionMsg, setArmActionMsg] = useState(null);
 
   const [capitalInput, setCapitalInput] = useState('400000');
-  const [modeInput, setModeInput] = useState('DUAL_FUNDED_CASH_ARENA');
+  const [modeInput, setModeInput] = useState('BOOK1_SWING_CNC_ONLY');
   const [marginModeInput, setMarginModeInput] = useState('CASH_1X');
   const [snifferReserveInput, setSnifferReserveInput] = useState('0');
   const [ddpiConfirmedInput, setDdpiConfirmedInput] = useState(false);

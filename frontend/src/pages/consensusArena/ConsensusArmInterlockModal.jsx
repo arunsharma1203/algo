@@ -60,7 +60,7 @@ export default function ConsensusArmInterlockModal({
 
   if (!isOpen) return null;
 
-  const activeMode = liveStatus?.execution_mode || 'DUAL_FUNDED_CASH_ARENA';
+  const activeMode = liveStatus?.execution_mode || 'BOOK1_SWING_CNC_ONLY';
   const isCncOnlyMode = activeMode === 'BOOK1_SWING_CNC_ONLY';
   const effectiveMarginMode = isCncOnlyMode ? 'CASH_1X' : marginModeInput || 'CASH_1X';
 
@@ -71,6 +71,10 @@ export default function ConsensusArmInterlockModal({
   const liveInvestedEq = liveStatus?.live_invested_equity_inr || 0;
   const snifferFw = liveStatus?.option_sniffer_firewall || {};
   const shadowGate = liveStatus?.shadow_gate_progress || {};
+  const b2IncubationGate = liveStatus?.book2_incubation_gate || null;
+  const b2LockedForLive = b2IncubationGate
+    ? b2IncubationGate.eligible_for_live_mis === false
+    : shadowGate.gate_ready_for_live_mis === false;
   const marginOk = liveStatus?.mode_margin_ok === true;
   const eligible = liveStatus?.readiness?.live_trading_eligible === true;
   const blockers = Array.isArray(liveStatus?.readiness?.blockers)
@@ -134,6 +138,7 @@ export default function ConsensusArmInterlockModal({
             <div className="grid grid-cols-1 gap-2">
               {ARENA_EXECUTION_MODES.map((m) => {
                 const selected = activeMode === m.id;
+                const isB1Only = m.id === 'BOOK1_SWING_CNC_ONLY';
                 return (
                   <button
                     key={m.id}
@@ -146,7 +151,18 @@ export default function ConsensusArmInterlockModal({
                         : 'border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800'
                     }`}
                   >
-                    <div className="font-bold text-xs">{m.title}</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-xs">{m.title}</span>
+                      {isB1Only ? (
+                        <span className="shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                          LIVE ELIGIBLE • 1.0x CNC
+                        </span>
+                      ) : b2LockedForLive ? (
+                        <span className="shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                          LOCKED • INCUBATION SHIELD (PAPER ONLY)
+                        </span>
+                      ) : null}
+                    </div>
                     <div className={`text-[11px] mt-0.5 ${selected ? 'text-slate-300' : 'text-slate-600'}`}>
                       {m.description}
                     </div>

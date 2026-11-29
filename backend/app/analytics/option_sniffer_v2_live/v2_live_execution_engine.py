@@ -25,9 +25,11 @@ import logging
 import os
 import queue
 import secrets
+import sqlite3
+import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from app.analytics.common.options_accounting import (
     OptionLeg,
@@ -167,11 +169,19 @@ class V2LiveExecutionEngine:
         max_observer_queue_age_ms: int = 5000,
         max_signal_decision_age_ms: int = 10000,
         autonomous_position_management: bool = True,
+        v1_conflict_checker: Optional[Callable[[], Dict[str, Any]]] = None,
+        enforce_v1_live_interlock: Optional[bool] = None,
     ):
         self._lock = threading.RLock()
         self.store = V2LiveLedgerStore(db_path)
         self.broker: V2BrokerClientProtocol = broker_client or UpstoxV2BrokerClient()
         self._has_custom_broker = broker_client is not None
+        self._v1_conflict_checker = v1_conflict_checker
+        self._enforce_v1_live_interlock: bool = (
+            bool(enforce_v1_live_interlock)
+            if enforce_v1_live_interlock is not None
+            else (not self._has_custom_broker or v1_conflict_checker is not None)
+        )
         self.order_poll_attempts = max(1, int(order_poll_attempts))
         self.order_poll_interval_sec = max(0.0, float(order_poll_interval_sec))
         self.short_not_found_min_checks = max(1, int(short_not_found_min_checks))
@@ -332,13 +342,25 @@ class V2LiveExecutionEngine:
                 continue
 
             now_mono = time.monotonic()
-            if not self._has_custom_broker and (now_mono - last_guardian_mono) >= 5.0:
+            if (not self._has_custom_broker or self._enforce_v1_live_interlock) and (now_mono - last_guardian_mono) >= 5.0:
                 last_guardian_mono = now_mono
-                try:
-                    if self.store.db_exists() and self.store.list_packages(states=OPEN_LIKE_PACKAGE_STATES):
-                        self.evaluate_independent_live_exits()
-                except Exception as exc:
-                    logger.debug("Independent live exit guardian check skipped: %s", exc)
+                if self._enforce_v1_live_interlock:
+                    try:
+                        if self.store.db_exists() and self.store.get_arm_state().get("armed"):
+                            if self._check_v1_live_conflict().get("active"):
+                                self.disarm_live(
+                                    reason="AUTO_DISARM_V1_LIVE_ARMED_PRIORITY",
+                                    actor="CROSS_ENGINE_GUARD",
+                                    include_paper_baseline=False,
+                                )
+                    except Exception as exc:
+                        logger.debug("Cross-engine V1 interlock guardian check skipped: %s", exc)
+                if not self._has_custom_broker:
+                    try:
+                        if self.store.db_exists() and self.store.list_packages(states=OPEN_LIKE_PACKAGE_STATES):
+                            self.evaluate_independent_live_exits()
+                    except Exception as exc:
+                        logger.debug("Independent live exit guardian check skipped: %s", exc)
 
             if not self._has_custom_broker and (now_mono - last_reconcile_mono) >= 30.0:
                 last_reconcile_mono = now_mono
@@ -691,6 +713,121 @@ class V2LiveExecutionEngine:
                 )
         return collisions
 
+    def _check_v1_live_conflict(self) -> Dict[str, Any]:
+        """
+        Zero-V1-touch cross-engine live interlock:
+          - Never imports/instantiates Option Sniffer Advance V1 (`AdvanceLiveBridge`) on cold start.
+          - When V1 is already loaded in `sys.modules`, inspects its live arm flag and open live positions.
+          - Otherwise opens canonical `market_data.db` strictly read-only (`?mode=ro`) only if it exists.
+        """
+        if not self._enforce_v1_live_interlock:
+            return {
+                "active": False,
+                "v1_armed": False,
+                "v1_active_live_positions": 0,
+                "reason": None,
+                "source": "DISABLED_CUSTOM_MOCK_BROKER",
+            }
+        if self._v1_conflict_checker is not None:
+            raw = dict(self._v1_conflict_checker() or {})
+            v1_armed = bool(raw.get("v1_armed", False))
+            v1_open_cnt = int(raw.get("v1_active_live_positions", 0) or 0)
+            active = bool(raw.get("active", v1_armed or v1_open_cnt > 0))
+            reason = raw.get("reason") or (
+                "Option Sniffer Advance V1 Live is currently ARMED or holding active live positions; disarm and flatten V1 before arming/entering V2 Live."
+                if active
+                else None
+            )
+            return {
+                "active": active,
+                "v1_armed": v1_armed,
+                "v1_active_live_positions": v1_open_cnt,
+                "reason": reason,
+                "source": str(raw.get("source") or "CUSTOM_V1_CONFLICT_CHECKER"),
+            }
+
+        v1_armed = False
+        v1_open_cnt = 0
+        src = "NONE"
+
+        mod = sys.modules.get("app.analytics.option_sniffer_advance_live.advance_live_bridge")
+        br = getattr(mod, "_BRIDGE_INSTANCE", None) if mod is not None else None
+        if br is not None:
+            src = "V1_BRIDGE_MEMORY"
+            try:
+                v1_armed = bool(getattr(br, "is_live_armed", False))
+            except Exception:
+                v1_armed = False
+            try:
+                active_fn = getattr(br, "get_active_live_positions", None)
+                if callable(active_fn):
+                    v1_open_cnt = len(list(active_fn() or []))
+            except Exception:
+                v1_open_cnt = 0
+        else:
+            db_mod = sys.modules.get("app.data.database")
+            override_db = getattr(db_mod, "_TEST_DB_PATH", None) if db_mod is not None else None
+            v1_db = str(override_db) if override_db else os.path.join(
+                os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")),
+                "market_data.db",
+            )
+            if os.path.exists(v1_db):
+                src = "V1_SQLITE_READONLY"
+                conn: Optional[sqlite3.Connection] = None
+                try:
+                    conn = sqlite3.connect(f"file:{v1_db}?mode=ro", uri=True, timeout=2.0)
+                    conn.execute("PRAGMA query_only=ON;")
+                    c_pkg = 0
+                    c_int = 0
+                    try:
+                        row_pkg = conn.execute(
+                            """
+                            SELECT COUNT(*) FROM option_advance_live_shadow_packages
+                            WHERE execution_tier = 'LIVE_ARMED'
+                              AND state IN (
+                                'LEG1_SUBMITTED', 'LEG2_SUBMITTED', 'OPEN_HEDGED', 'OPEN_LONG',
+                                'EXITING_SHORT', 'EXITING_WING', 'EXITING_LONG', 'EXIT_RETRY_PENDING'
+                              )
+                            """
+                        ).fetchone()
+                        c_pkg = int(row_pkg[0] or 0) if row_pkg else 0
+                    except sqlite3.Error:
+                        c_pkg = 0
+                    try:
+                        row_int = conn.execute(
+                            """
+                            SELECT COUNT(*) FROM option_advance_live_order_intents
+                            WHERE state IN ('SUBMITTED', 'PARTIALLY_FILLED', 'FILLED')
+                              AND COALESCE(exit_state, '') != 'CONFIRMED_FLAT'
+                            """
+                        ).fetchone()
+                        c_int = int(row_int[0] or 0) if row_int else 0
+                    except sqlite3.Error:
+                        c_int = 0
+                    v1_open_cnt = c_pkg + c_int
+                except Exception:
+                    v1_open_cnt = 0
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+        active = bool(v1_armed or v1_open_cnt > 0)
+        reason = (
+            "Option Sniffer Advance V1 Live is currently ARMED or holding active live positions; disarm and flatten V1 before arming/entering V2 Live."
+            if active
+            else None
+        )
+        return {
+            "active": active,
+            "v1_armed": v1_armed,
+            "v1_active_live_positions": v1_open_cnt,
+            "reason": reason,
+            "source": src,
+        }
+
     def get_operator_arm_challenge(self) -> Dict[str, Any]:
         """Returns session arm challenge strictly behind authenticated operator POST routes."""
         hide_challenge = os.environ.get("OSV2_HIDE_UI_PIN_CHALLENGE", "").strip().lower() in ("1", "true", "yes")
@@ -765,6 +902,7 @@ class V2LiveExecutionEngine:
             "daily_unrealized_mtm_unpriced": has_unpriced,
             "daily_combined_net_inr": daily_combined,
             "unresolved_faults": faults,
+            "v1_live_conflict": self._check_v1_live_conflict(),
             "paper_baseline_summary": self._read_paper_baseline_summary() if include_paper_baseline else None,
             "upstox_verified_api_facts": UPSTOX_VERIFIED_API_FACTS,
             "disclaimer": "An AI backtest or paper baseline does not prove future income. Broker orders execute only when armed by human PIN.",
@@ -871,6 +1009,17 @@ class V2LiveExecutionEngine:
             if faults["total_blocking_faults"] > 0:
                 raise RuntimeError(
                     f"Cannot arm with {faults['total_blocking_faults']} unresolved fault(s); run reconciliation first."
+                )
+
+            v1_conflict = self._check_v1_live_conflict()
+            if v1_conflict.get("active"):
+                if self.store.db_exists():
+                    self.store.append_audit("ARM_BLOCKED_V1_LIVE_CONFLICT", actor, v1_conflict)
+                raise RuntimeError(
+                    str(
+                        v1_conflict.get("reason")
+                        or "Cannot arm V2 Live while Option Sniffer Advance V1 Live is armed or holding open live positions."
+                    )
                 )
 
             funds_snapshot: Dict[str, Any] = {}
@@ -1884,6 +2033,25 @@ class V2LiveExecutionEngine:
                 return {"ok": False, "status": "INVALID_SIGNAL_IDENTITY"}
             if book_id not in (arm_state.get("selected_books") or []) or book_id not in ALLOWED_LIVE_BOOKS:
                 return {"ok": False, "status": "BOOK_NOT_ARMED_OR_BLOCKED"}
+
+            v1_conflict = self._check_v1_live_conflict()
+            if v1_conflict.get("active"):
+                self.disarm_live(
+                    reason="AUTO_DISARM_V1_LIVE_ARMED_PRIORITY",
+                    actor="CROSS_ENGINE_GUARD",
+                    include_paper_baseline=False,
+                )
+                if self.store.db_exists():
+                    self.store.append_audit(
+                        "ENTRY_BLOCKED_V1_LIVE_PRIORITY",
+                        "CROSS_ENGINE_GUARD",
+                        {"signal_id": signal_id, **v1_conflict},
+                    )
+                return {
+                    "ok": False,
+                    "status": "BLOCKED_V1_LIVE_ARMED_PRIORITY",
+                    "v1_live_conflict": v1_conflict,
+                }
 
             armed_for_date = str(arm_state.get("armed_for_date") or "").strip()
             if armed_for_date and session_date > armed_for_date:

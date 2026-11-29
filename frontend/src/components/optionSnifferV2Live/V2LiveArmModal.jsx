@@ -124,6 +124,7 @@ export default function V2LiveArmModal({
     ? pinInput.trim() === expectedPin
     : /^\d{4}$/.test(pinInput.trim());
   const faults = liveStatus?.unresolved_faults || { total_blocking_faults: 0 };
+  const v1Conflict = liveStatus?.v1_live_conflict || { active: false };
 
   const effFunds = localFunds || fundsPreview || null;
   const availMargin =
@@ -139,6 +140,7 @@ export default function V2LiveArmModal({
     ? !submitting
     : Boolean(liveStatus) &&
       faults.total_blocking_faults === 0 &&
+      !v1Conflict.active &&
       !marginInsufficient &&
       humanConfirmed &&
       pinMatchOk &&
@@ -305,6 +307,16 @@ export default function V2LiveArmModal({
 
           {!isPaperSelected && (
             <>
+              {v1Conflict.active && (
+                <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-700 text-xs text-rose-200 flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>
+                    {v1Conflict.reason ||
+                      'Option Sniffer Advance V1 Live is armed or holding active live positions. Disarm & flatten V1 before arming V2 Live.'}
+                  </span>
+                </div>
+              )}
+
               {faults.total_blocking_faults > 0 && (
                 <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-700 text-xs text-rose-200 flex items-start gap-2">
                   <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />

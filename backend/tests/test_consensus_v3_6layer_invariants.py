@@ -482,7 +482,11 @@ class TestConsensusV3SixLayerInvariants(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_p = os.path.join(tmp, "live_mock.db")
             _seed_synthetic_fno_db(db_p)
-            bridge = ConsensusArenaExecutionBridge(db_path=db_p, session_id="live_suite")
+            bridge = ConsensusArenaExecutionBridge(
+                db_path=db_p,
+                session_id="live_suite",
+                enforce_book2_incubation_gate=False,
+            )
             bridge.configure_arena_capital(
                 funded_capital_inr=50000.0,
                 execution_mode="DUAL_FUNDED_CASH_ARENA",
@@ -1064,7 +1068,11 @@ class TestConsensusV3SixLayerInvariants(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_p = os.path.join(tmp, "bug4.db")
             _seed_synthetic_fno_db(db_p)
-            bridge = ConsensusArenaExecutionBridge(db_path=db_p, session_id="bug4_test")
+            bridge = ConsensusArenaExecutionBridge(
+                db_path=db_p,
+                session_id="bug4_test",
+                enforce_book2_incubation_gate=False,
+            )
             bridge.configure_arena_capital(100000.0, MODE_DUAL_FUNDED_ARENA, reset_ledger=True)
 
             sig = [{

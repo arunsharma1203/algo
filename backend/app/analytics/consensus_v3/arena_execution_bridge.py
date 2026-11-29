@@ -23,6 +23,7 @@ import random
 import re
 import sqlite3
 import statistics
+import sys
 import threading
 import time
 import uuid
@@ -354,12 +355,14 @@ class ConsensusArenaExecutionBridge:
         session_id: str = "default_v3_arena",
         persistent_conn: Optional[sqlite3.Connection] = None,
         isolate_risk_ledger: bool = False,
+        enforce_book2_incubation_gate: bool = True,
     ):
         self.db_path = db_path or get_db_path()
         self._persistent_conn = persistent_conn
         if self._persistent_conn is not None:
             self._persistent_conn.row_factory = sqlite3.Row
         self._isolate_risk_ledger = bool(isolate_risk_ledger)
+        self._enforce_book2_incubation_gate = bool(enforce_book2_incubation_gate)
         self.shadow_session_id = session_id
         self.live_session_id = "live_v3_upstox" if session_id == "default_v3_arena" else f"{session_id}__live_upstox"
         self._lock = threading.RLock()
@@ -1451,13 +1454,113 @@ class ConsensusArenaExecutionBridge:
             "gate_ready_for_live_mis": sess_cnt >= 60,
         }
 
+    def _get_book2_live_incubation_gate(
+        self,
+        shadow_progress: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Structural execution lock on Book-2 Live `MIS` (`DUAL_FUNDED_CASH_ARENA` & `BOOK2_INTRADAY_MIS_SNIFFER`):
+          - Book-2 `LIVE_UPSTOX` routing stays locked behind `PAPER_INCUBATION_LOSS_SHIELD` until BOTH:
+            1) >= 60 prospective shadow sessions are completed (`gate_ready_for_live_mis == True`), AND
+            2) `empirical_audit_v3_1.json` reports positive net OOS P&L (`V3_1_PLAYBOOK_2B_SHORT.net_pnl_inr > 0`).
+          - `BOOK1_SWING_CNC_ONLY` remains independently eligible for 1.0x Cash Delivery (`CNC`).
+        """
+        sg = shadow_progress if shadow_progress is not None else self.get_shadow_gate_progress()
+        backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        aud_path = os.path.join(backend_dir, "models", "consensus_v3", "empirical_audit_v3_1.json")
+        has_audit = False
+        net_2b = 0.0
+        if os.path.exists(aud_path):
+            try:
+                with open(aud_path, "r", encoding="utf-8") as fh:
+                    aud = json.load(fh)
+                b2_2b = (((aud or {}).get("book2_audit") or {}).get("strategies") or {}).get("V3_1_PLAYBOOK_2B_SHORT") or {}
+                if "net_pnl_inr" in b2_2b:
+                    net_2b = float(b2_2b.get("net_pnl_inr") or 0.0)
+                    has_audit = True
+            except Exception:
+                has_audit = False
+                net_2b = 0.0
+
+        oos_positive = bool(has_audit and net_2b > 0.0)
+        shadow_60d_met = bool(sg.get("gate_ready_for_live_mis"))
+        if not self._enforce_book2_incubation_gate:
+            eligible = True
+            gate_status = "OVERRIDE_FOR_ISOLATED_TEST"
+        else:
+            eligible = bool(shadow_60d_met and oos_positive)
+            gate_status = "ACTIVE_RETAINED" if eligible else "PAPER_INCUBATION_LOSS_SHIELD"
+
+        return {
+            "enforced": self._enforce_book2_incubation_gate,
+            "eligible_for_live_mis": eligible,
+            "gate_status": gate_status,
+            "shadow_sessions_completed": int(sg.get("completed_sessions", 0)),
+            "shadow_sessions_target": int(sg.get("target_sessions", 60)),
+            "shadow_gate_60d_met": shadow_60d_met,
+            "oos_audit_net_pnl_inr": round(float(net_2b), 2) if has_audit else None,
+            "oos_audit_positive": oos_positive,
+        }
+
     def _is_option_sniffer_armed(self) -> Tuple[bool, str]:
-        """Read-only check across OptionSnifferAdvance & Legacy OptionSniffer bridges (`0` mutation!)."""
+        """Read-only check across OptionSnifferAdvance V1, V2 Live & Legacy OptionSniffer bridges (`0` mutation!)."""
         try:
             from app.analytics.option_sniffer_advance_live import get_advance_live_bridge
             adv = get_advance_live_bridge()
             if getattr(adv, "is_live_armed", False):
                 return True, "OPTION_SNIFFER_ADVANCE_ARMED"
+        except Exception:
+            pass
+        try:
+            from app.analytics.option_sniffer_v2_live.v2_live_ledger import now_ist_date, resolve_v2_live_db_path
+
+            today_ist = now_ist_date()
+            open_states = (
+                "OPENING_BUY_WING",
+                "OPENING_SHORT",
+                "OPEN",
+                "CLOSING",
+                "UNWINDING_INCOMPLETE",
+                "MANUAL_INTERVENTION_REQUIRED",
+                "RECONCILE_MISMATCH",
+            )
+            mod_v2 = sys.modules.get("app.analytics.option_sniffer_v2_live.v2_live_execution_engine")
+            eng_v2 = getattr(mod_v2, "_ENGINE_INSTANCE", None) if mod_v2 is not None else None
+            if eng_v2 is not None and eng_v2.store.db_exists():
+                arm_st = eng_v2.store.get_arm_state()
+                arm_date = str(arm_st.get("armed_for_date") or "").strip()
+                if bool(arm_st.get("armed")) and (not arm_date or arm_date == today_ist):
+                    return True, "OPTION_SNIFFER_V2_LIVE_ARMED"
+                eng_open_states = list(getattr(mod_v2, "OPEN_LIKE_PACKAGE_STATES", open_states))
+                if eng_v2.store.list_packages(states=eng_open_states):
+                    return True, "OPTION_SNIFFER_V2_LIVE_ACTIVE_POSITION"
+            else:
+                v2_db_p = resolve_v2_live_db_path()
+                if os.path.exists(v2_db_p):
+                    conn_v2: Optional[sqlite3.Connection] = None
+                    try:
+                        conn_v2 = sqlite3.connect(f"file:{v2_db_p}?mode=ro", uri=True, timeout=2.0)
+                        conn_v2.execute("PRAGMA query_only=ON;")
+                        arm_row = conn_v2.execute(
+                            "SELECT armed, armed_for_date FROM osv2_live_arm_state WHERE id = 1"
+                        ).fetchone()
+                        if arm_row and int(arm_row[0] or 0) == 1:
+                            arm_date_db = str(arm_row[1] or "").strip()
+                            if not arm_date_db or arm_date_db == today_ist:
+                                return True, "OPTION_SNIFFER_V2_LIVE_ARMED"
+                        ph = ",".join(["?"] * len(open_states))
+                        pkg_row = conn_v2.execute(
+                            f"SELECT COUNT(*) FROM osv2_live_packages WHERE state IN ({ph})",
+                            open_states,
+                        ).fetchone()
+                        if pkg_row and int(pkg_row[0] or 0) > 0:
+                            return True, "OPTION_SNIFFER_V2_LIVE_ACTIVE_POSITION"
+                    finally:
+                        if conn_v2 is not None:
+                            try:
+                                conn_v2.close()
+                            except Exception:
+                                pass
         except Exception:
             pass
         try:
@@ -1648,6 +1751,16 @@ class ConsensusArenaExecutionBridge:
         if live_acct["circuit_breaker"]["is_session_halted"]:
             blockers.append("DAILY_LOSS_CIRCUIT_BREAKER_TRIPPED")
 
+        sg_prog = self.get_shadow_gate_progress()
+        b2_inc = self._get_book2_live_incubation_gate(shadow_progress=sg_prog)
+        if acct["execution_mode"] in (MODE_DUAL_FUNDED_ARENA, MODE_BOOK2_INTRADAY_MIS) and not b2_inc["eligible_for_live_mis"]:
+            oos_val = b2_inc["oos_audit_net_pnl_inr"] if b2_inc["oos_audit_net_pnl_inr"] is not None else 0.0
+            blockers.append(
+                f"BOOK2_MIS_LOCKED_BY_INCUBATION_LOSS_SHIELD "
+                f"(Shadow {b2_inc['shadow_sessions_completed']}/{b2_inc['shadow_sessions_target']}d, "
+                f"OOS ₹{oos_val:,.2f} <= 0 — Switch mode to BOOK1_SWING_CNC_ONLY)"
+            )
+
         return {
             "engine_version": ENGINE_VERSION,
             "protocol_id": PROTOCOL_ID,
@@ -1670,7 +1783,8 @@ class ConsensusArenaExecutionBridge:
             "configured_sleeve_capital_inr": live_acct["funded_capital_inr"],
             "mode_margin_ok": margin_ok,
             "active_live_positions": live_open,
-            "shadow_gate_progress": self.get_shadow_gate_progress(),
+            "shadow_gate_progress": sg_prog,
+            "book2_incubation_gate": b2_inc,
             "circuit_breaker": acct["circuit_breaker"],
             "accounting": acct,
             "stream_health": {"websocket_connected": ws_connected},
@@ -2165,6 +2279,16 @@ class ConsensusArenaExecutionBridge:
             risk_budget_inr = acct["current_equity_inr"] * (risk_pct / 100.0)
             daily_halt_budget_inr = acct["funded_capital_inr"] * DAILY_LOSS_HALT_FRACTION
             exec_env = "PAPER_SHADOW" if (self.simulation_mode or force_shadow_session) else "LIVE_UPSTOX"
+            if exec_env == "LIVE_UPSTOX":
+                b2_inc = self._get_book2_live_incubation_gate()
+                if not b2_inc["eligible_for_live_mis"]:
+                    logger.warning(
+                        "[ConsensusV3LiveBridge] Blocked live Book-2 MIS reservation under %s (%s/%s shadow sessions).",
+                        b2_inc["gate_status"],
+                        b2_inc["shadow_sessions_completed"],
+                        b2_inc["shadow_sessions_target"],
+                    )
+                    return []
 
             check_l1 = (exec_env == "LIVE_UPSTOX" and (allow_broker_probe or l1_quotes is not None)) or (l1_quotes is not None)
             if check_l1:
