@@ -59,19 +59,22 @@ async function liveJsonFetch(path, options = {}) {
     const msg = (body && (body.detail || body.message)) || `HTTP ${res.status} on ${path}`;
     throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error(`Invalid live data on ${path}`);
+  }
   return body;
 }
 
-export async function fetchV2LiveStatus(includePaperBaseline = true) {
-  return liveJsonFetch(`/status?include_paper_baseline=${includePaperBaseline ? 'true' : 'false'}`);
+export async function fetchV2LiveStatus(includePaperBaseline = true, { signal } = {}) {
+  return liveJsonFetch(`/status?include_paper_baseline=${includePaperBaseline ? 'true' : 'false'}`, { signal });
 }
 
-export async function fetchV2LiveFundsPreview(forceRefresh = false) {
-  return liveJsonFetch(`/funds-preview?force_refresh=${forceRefresh ? 'true' : 'false'}`);
+export async function fetchV2LiveFundsPreview(forceRefresh = false, { signal } = {}) {
+  return liveJsonFetch(`/funds-preview?force_refresh=${forceRefresh ? 'true' : 'false'}`, { signal });
 }
 
-export async function fetchV2LivePositions() {
-  return liveJsonFetch('/positions');
+export async function fetchV2LivePositions({ signal } = {}) {
+  return liveJsonFetch('/positions', { signal });
 }
 
 export async function fetchV2LiveAuditLog(limit = 50) {

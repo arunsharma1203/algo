@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import atexit
 from contextlib import contextmanager
+from datetime import date, timedelta
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ import threading
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from app.data.database import get_canonical_db_path, is_testing_environment
+from app.analytics.option_sniffer_v2.v2_config import is_nse_trading_session, parse_ist_timestamp_ms
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 _DEFAULT_V2_DB_PATH = os.path.join(_REPO_ROOT, "backend", "data", "option_sniffer_advance_v2.db")
@@ -1439,6 +1441,9 @@ class V2LedgerStore:
         run_mode: Optional[str] = None,
         config_hash: Optional[str] = None,
         limit: int = 200,
+        *,
+        session_date: Optional[str] = None,
+        book_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         conn = self._connect_readonly_if_exists()
         if conn is None:
@@ -1452,6 +1457,12 @@ class V2LedgerStore:
             if config_hash:
                 clauses.append("config_hash = ?")
                 params.append(config_hash)
+            if session_date:
+                clauses.append("session_date = ?")
+                params.append(session_date)
+            if book_id:
+                clauses.append("book_id = ?")
+                params.append(book_id)
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             rows = conn.execute(
                 f"SELECT * FROM osv2_signals {where} ORDER BY bar_ts DESC, signal_id ASC LIMIT ?;",
@@ -1564,6 +1575,41 @@ class V2LedgerStore:
                 separators=(",", ":"),
             )
             return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+        finally:
+            conn.close()
+
+    def get_prior_vix_closes(self, before_session_date: str) -> List[float]:
+        """Read one completed closing-bar VIX value per regular session from V2's ledger."""
+        session = date.fromisoformat(before_session_date)
+        days = []
+        while len(days) < 10:
+            session -= timedelta(days=1)
+            if is_nse_trading_session(session.isoformat()):
+                days.append(session.isoformat())
+        conn = self._connect_readonly_if_exists()
+        if conn is None:
+            return []
+        try:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='osv2_completed_bars_1m'").fetchone():
+                return []
+            cutoff_ms = parse_ist_timestamp_ms(f"{before_session_date} 00:00:00")
+            by_day = {}
+            for row in conn.execute(
+                f"""
+                SELECT session_date, run_mode, MIN(vix_c) AS vix_close
+                FROM osv2_completed_bars_1m
+                WHERE session_date IN ({','.join('?' for _ in days)})
+                  AND bar_open_ts = session_date || ' 15:29:00'
+                  AND decision_ts_ms >= bar_close_ts_ms AND decision_ts_ms < ?
+                  AND run_mode IN ('FORWARD_PAPER', 'REPLAY_V2_2_CAUSAL')
+                  AND vix_c > 0 AND vix_c < 1000
+                GROUP BY session_date, run_mode HAVING MIN(vix_c) = MAX(vix_c)
+                ORDER BY session_date, CASE run_mode WHEN 'FORWARD_PAPER' THEN 0 ELSE 1 END
+                """,
+                (*days, cutoff_ms),
+            ):
+                by_day.setdefault(row["session_date"], float(row["vix_close"]))
+            return list(by_day.values())
         finally:
             conn.close()
 

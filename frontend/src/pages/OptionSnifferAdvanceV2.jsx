@@ -19,33 +19,45 @@ export default function OptionSnifferAdvanceV2() {
   const [liveStatus, setLiveStatus] = useState(null);
   const [livePositions, setLivePositions] = useState(null);
   const [fundsPreview, setFundsPreview] = useState(null);
+  const [liveErrors, setLiveErrors] = useState({});
   const [loading, setLoading] = useState(true);
   const [armModalOpen, setArmModalOpen] = useState(false);
-  const refreshBusyRef = useRef(false);
+  const refreshFlightRef = useRef(null);
   const endpointsRef = useRef({});
 
-  const refreshAll = useCallback(async ({ forceFunds = false } = {}) => {
-    if (refreshBusyRef.current) return;
-    refreshBusyRef.current = true;
-    try {
-      const [paperRes, lStatus, lPos, lFunds] = await Promise.all([
-        fetchAllV2EndpointsReadOnly({
-          previousState: endpointsRef.current || {},
-          keys: ['overview', 'positions', 'diagnostics', 'opportunities'],
-        }),
-        fetchV2LiveStatus(false).catch(() => null),
-        fetchV2LivePositions().catch(() => null),
-        fetchV2LiveFundsPreview(forceFunds).catch(() => null),
-      ]);
-      endpointsRef.current = paperRes;
-      setEndpoints(paperRes);
-      if (lStatus) setLiveStatus(lStatus);
-      if (lPos) setLivePositions(lPos);
-      if (lFunds) setFundsPreview(lFunds);
-    } finally {
-      refreshBusyRef.current = false;
-      setLoading(false);
+  const refreshAll = useCallback(function refresh({ forceFunds = false } = {}) {
+    const running = refreshFlightRef.current;
+    if (running) {
+      return forceFunds ? running.then(() => refresh({ forceFunds })) : running;
     }
+    const signal = AbortSignal.timeout(8000);
+    const readLive = async (label, request, setData, preserveOnError = false) => {
+      try {
+        setData(await request());
+        setLiveErrors((prev) => ({ ...prev, [label]: null }));
+      } catch (error) {
+        if (!preserveOnError) setData(null);
+        setLiveErrors((prev) => ({ ...prev, [label]: error?.message || 'Request failed' }));
+      }
+    };
+    const pending = Promise.allSettled([
+      fetchAllV2EndpointsReadOnly({
+        previousState: endpointsRef.current,
+        keys: ['overview', 'positions', 'diagnostics', 'opportunities'],
+        signal,
+      }).then((paperRes) => {
+        endpointsRef.current = paperRes;
+        setEndpoints(paperRes);
+      }),
+      readLive('Live status', () => fetchV2LiveStatus(false, { signal }), setLiveStatus),
+      readLive('Live positions', () => fetchV2LivePositions({ signal }), setLivePositions, true),
+      readLive('Broker funds', () => fetchV2LiveFundsPreview(forceFunds, { signal }), setFundsPreview),
+    ]).finally(() => {
+      refreshFlightRef.current = null;
+      setLoading(false);
+    });
+    refreshFlightRef.current = pending;
+    return pending;
   }, []);
 
   useEffect(() => {
@@ -58,6 +70,12 @@ export default function OptionSnifferAdvanceV2() {
   const positions = endpoints?.positions?.data || null;
   const diagnostics = endpoints?.diagnostics?.data || null;
   const opportunities = endpoints?.opportunities?.data || null;
+  const refreshAfterAction = () => refreshAll({ forceFunds: true });
+  const endpointWarnings = [
+    ['Paper positions', endpoints?.positions],
+    ['System health', endpoints?.diagnostics],
+    ['Signal evaluations', endpoints?.opportunities],
+  ].filter(([, entry]) => entry?.error);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 px-4 py-5 sm:px-6">
@@ -68,18 +86,31 @@ export default function OptionSnifferAdvanceV2() {
           overview={overview}
           endpoints={endpoints}
           liveStatus={liveStatus}
+          openLiveCount={livePositions?.open_packages?.length}
           fundsPreview={fundsPreview}
           isLoading={loading}
-          onRefreshAll={() => refreshAll({ forceFunds: true })}
+          onRefreshAll={refreshAfterAction}
           onOpenArmModal={() => setArmModalOpen(true)}
         />
 
         <main>
+          {(endpointWarnings.length > 0 || Object.values(liveErrors).some(Boolean) || fundsPreview?.error) && (
+            <div role="status" className="mb-4 space-y-1 rounded-lg border border-amber-800 bg-amber-950/50 p-3 text-xs text-amber-200">
+              {endpointWarnings.map(([label, entry]) => (
+                <p key={label}>{label} · {entry.stale ? `Cached as of ${entry.asOfIst || 'previous poll'}` : 'Unavailable'} · {entry.error}</p>
+              ))}
+              {Object.entries(liveErrors).filter(([, error]) => error).map(([label, error]) => (
+                <p key={label}>{label} · {label === 'Live positions' && livePositions ? 'Showing last successful snapshot' : 'Unavailable'} · {error}</p>
+              ))}
+              {fundsPreview?.error && <p>Broker funds · {fundsPreview.error}</p>}
+            </div>
+          )}
           {activeTab === 'overview' && (
             <V2OverviewTab
               overview={overview}
               liveStatus={liveStatus}
               fundsPreview={fundsPreview}
+              isLoading={loading}
             />
           )}
           {activeTab === 'signals' && (
@@ -92,7 +123,8 @@ export default function OptionSnifferAdvanceV2() {
                 <V2LivePositionsPanel
                   liveStatus={liveStatus}
                   livePositions={livePositions}
-                  onRefreshAll={refreshAll}
+                  positionsStale={Boolean(liveErrors['Live positions'])}
+                  onRefreshAll={refreshAfterAction}
                 />
               }
             />
@@ -108,8 +140,8 @@ export default function OptionSnifferAdvanceV2() {
           overview={overview}
           liveStatus={liveStatus}
           fundsPreview={fundsPreview}
-          onCompleted={() => refreshAll({ forceFunds: true })}
-          onRefreshStatus={() => refreshAll({ forceFunds: true })}
+          onCompleted={refreshAfterAction}
+          onRefreshStatus={refreshAfterAction}
         />
       </div>
     </div>

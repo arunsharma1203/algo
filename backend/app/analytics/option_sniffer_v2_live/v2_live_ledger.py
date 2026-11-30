@@ -651,6 +651,24 @@ class V2LiveLedgerStore:
         finally:
             conn.close()
 
+    def closed_trade_totals(self, start_ms: int, end_ms: int) -> Dict[str, Any]:
+        """Return ledger totals by exit time in the half-open reporting window."""
+        if not self.db_exists():
+            return {"count": 0, "net_inr": 0.0}
+        conn = self._connect(readonly=True)
+        try:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS count, SUM(realized_net_inr) AS net_inr
+                FROM osv2_live_packages
+                WHERE state = 'CLOSED' AND exit_ts_ms >= ? AND exit_ts_ms < ?
+                """,
+                (start_ms, end_ms),
+            ).fetchone()
+            return {"count": int(row["count"]), "net_inr": round(float(row["net_inr"] or 0.0), 2)}
+        finally:
+            conn.close()
+
     def list_packages(self, *, states: Optional[List[str]] = None, limit: int = 100) -> List[Dict[str, Any]]:
         if not self.db_exists():
             return []
@@ -662,7 +680,8 @@ class V2LiveLedgerStore:
                 ph = ",".join("?" for _ in states)
                 sql += f" AND state IN ({ph})"
                 params.extend(states)
-            sql += " ORDER BY entry_ts_ms DESC LIMIT ?;"
+            order_column = "exit_ts_ms" if states == ["CLOSED"] else "entry_ts_ms"
+            sql += f" ORDER BY {order_column} DESC, live_package_id ASC LIMIT ?;"
             params.append(int(limit))
             rows = []
             for r in conn.execute(sql, params).fetchall():

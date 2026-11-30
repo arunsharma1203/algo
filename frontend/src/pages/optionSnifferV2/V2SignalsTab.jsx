@@ -1,7 +1,45 @@
 import React from 'react';
 import { CheckCircle2, XCircle } from 'lucide-react';
 
+const formatRatio = (value) => value == null ? '—' : Number(value).toFixed(3);
+const elapsedMs = (end, start) => end == null || start == null ? '—' : `${end - start} ms`;
+const BOOK_LABELS = {
+  V2_BOOK_A_INTRADAY_CREDIT: 'Book A',
+  V2_BOOK_B_PAID_FLOW: 'Book B',
+};
+
+function DecisionEvidence({ row }) {
+  const vrp = row.gate_inputs?.vrp_evidence;
+  const timing = row.quote_timestamps;
+  const failed = row.failed_gates ?? row.gates?.filter((gate) => !gate.passed) ?? [];
+  if (!vrp && !timing && !failed.length && !row.contract_identity) return null;
+
+  return (
+    <details className="mt-1 whitespace-normal text-slate-300">
+      <summary className="cursor-pointer text-sky-300">Decision details</summary>
+      <div className="space-y-1 py-2">
+        {row.contract_identity?.trading_symbol && <p>{row.contract_identity.trading_symbol}</p>}
+        {vrp && (
+          <p>VRP gate {formatRatio(vrp.vrp_ratio)} · Horizon adjusted {formatRatio(vrp.vrp_ratio_horizon_matched)} (advisory) · ATM expiry {vrp.atm_expiry ?? '—'}</p>
+        )}
+        {timing && (
+          <>
+            <p>Spot age {elapsedMs(row.decision_ts_ms, timing.spot_ts_ms)} · Futures age {elapsedMs(row.decision_ts_ms, timing.fut_ts_ms)} · Pair skew {elapsedMs(timing.spot_fut_skew_ms, 0)}</p>
+            {(timing.spot || timing.fut) && (
+              <p>V2 processing lag · Spot {elapsedMs(timing.spot?.v2_processed_ts_ms, timing.spot?.v2_ingress_ts_ms)} · Futures {elapsedMs(timing.fut?.v2_processed_ts_ms, timing.fut?.v2_ingress_ts_ms)}</p>
+            )}
+          </>
+        )}
+        {failed.map((gate, i) => (
+          <p key={`${gate.name}-${i}`}>{gate.name} · {gate.current ?? '—'} · Required {gate.target ?? '—'}</p>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 export default function V2SignalsTab({ overview, opportunities }) {
+  const [visibleCount, setVisibleCount] = React.useState(30);
   const vrp = overview?.vrp_telemetry || {};
   const aiml = overview?.aiml_passive_telemetry || {};
   const rows = (overview?.book_status_rows || []).filter(
@@ -15,9 +53,9 @@ export default function V2SignalsTab({ overview, opportunities }) {
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
         <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
           <div>
-            <h3 className="text-sm font-bold text-white">HAR-RV &amp; Same-Week Black-76 VRP Telemetry</h3>
+            <h3 className="text-sm font-bold text-white">Book B Volatility Pricing</h3>
             <p className="text-xs text-slate-400">
-              Book B only buys convexity breakouts when same-week ATM straddle IV &le; 1.15 &times; HAR-RV forecast.
+              The active gate requires ATM straddle IV &le; 1.15 &times; the HAR-RV forecast for Book B.
             </p>
           </div>
           <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-800 text-slate-200 border border-slate-700">
@@ -25,12 +63,17 @@ export default function V2SignalsTab({ overview, opportunities }) {
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
             <div className="text-slate-400 text-[11px]">ATM Strike &amp; Straddle</div>
             <div className="font-semibold text-white mt-1">
               {vrp.atm_strike ? `${vrp.atm_strike} (CE ${vrp.atm_ce_mid ?? '—'} + PE ${vrp.atm_pe_mid ?? '—'})` : '—'}
             </div>
+            <div className="text-slate-400 mt-1">{vrp.atm_expiry ?? 'Expiry unavailable'}</div>
+          </div>
+          <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
+            <div className="text-slate-400 text-[11px]">Horizon-Adjusted VRP (Advisory)</div>
+            <div className="font-semibold text-sky-300 mt-1">{formatRatio(vrp.vrp_ratio_horizon_matched)}</div>
           </div>
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
             <div className="text-slate-400 text-[11px]">ATM Straddle IV</div>
@@ -109,12 +152,12 @@ export default function V2SignalsTab({ overview, opportunities }) {
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-bold text-white">Recent Signal Evaluations (Read-Only Audit Trail)</h3>
-          <span className="text-xs text-slate-400">{oppRows.length} recent events</span>
+          <span className="text-xs text-slate-400">{opportunities ? `Showing ${Math.min(visibleCount, oppRows.length)} of ${oppRows.length} loaded` : 'Unavailable'}</span>
         </div>
 
         {oppRows.length === 0 ? (
           <div className="text-xs text-slate-400 py-4 text-center">
-            No completed bar evaluations recorded yet in forward paper ledger.
+            {opportunities ? 'No evaluations recorded in the forward paper ledger.' : 'Signal evaluations are unavailable.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -129,10 +172,10 @@ export default function V2SignalsTab({ overview, opportunities }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {oppRows.slice(0, 30).map((o) => (
+                {oppRows.slice(0, visibleCount).map((o) => (
                   <tr key={o.opportunity_id} className="text-slate-300">
                     <td className="py-2 pr-3 font-mono whitespace-nowrap">{o.bar_ts}</td>
-                    <td className="py-2 pr-3 font-semibold">{o.book_id}</td>
+                    <td className="py-2 pr-3 font-semibold">{BOOK_LABELS[o.book_id] ?? o.book_id}</td>
                     <td className="py-2 pr-3">{o.direction || '—'}</td>
                     <td className="py-2 pr-3">
                       <span
@@ -148,13 +191,19 @@ export default function V2SignalsTab({ overview, opportunities }) {
                       </span>
                     </td>
                     <td className="py-2 pr-3 font-mono text-[11px] text-slate-400">
-                      {o.primary_reject_reason || 'ALL_GATES_PASSED'}
+                      {o.primary_reject_reason || (o.decision_status === 'ACCEPTED' ? 'ALL_GATES_PASSED' : '—')}
+                      <DecisionEvidence row={o} />
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+        )}
+        {visibleCount < oppRows.length && (
+          <button type="button" className="rounded border border-slate-700 px-3 py-1 text-xs text-sky-300" onClick={() => setVisibleCount((count) => count + 30)}>
+            Show more evaluations
+          </button>
         )}
       </div>
     </div>

@@ -16,10 +16,10 @@ export default function V2AuditTab({ overview, diagnostics, liveStatus }) {
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-1.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">Collector &amp; L5 Stream</div>
           <div className="text-sm font-bold text-white">
-            {overview?.collection_status?.collector_state || 'STANDBY_NOT_STARTED'}
+            {overview?.collection_status?.collector_state || 'Unavailable'}
           </div>
           <div className="text-xs text-slate-400">
-            Bars Today: {hygiene.completed_bars_today ?? 0} &bull; ORB30:{' '}
+            Bars Today: {hygiene.completed_bars_today ?? '—'} &bull; ORB30:{' '}
             {hygiene.orb30_ready ? 'READY' : 'WARMING'}
           </div>
         </div>
@@ -38,21 +38,21 @@ export default function V2AuditTab({ overview, diagnostics, liveStatus }) {
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-1.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">Protected Models &amp; Live Bridge</div>
           <div className="flex items-center gap-1.5 text-sm font-bold">
-            {integrity.all_unchanged !== false ? (
+            {integrity.all_unchanged === true ? (
               <>
                 <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                 <span className="text-emerald-400">V1 / Preregistration Locked</span>
               </>
-            ) : (
+            ) : integrity.all_unchanged === false ? (
               <>
                 <AlertTriangle className="h-4 w-4 text-rose-400" />
                 <span className="text-rose-400">Hash Drift Detected</span>
               </>
-            )}
+            ) : <span className="text-slate-400">Integrity check unavailable</span>}
           </div>
           <div className="text-xs text-slate-400">
-            Observer Attached: {liveStatus?.paper_observer_attached ? 'YES' : 'NO'} &bull; Faults:{' '}
-            {liveStatus?.unresolved_faults?.total_blocking_faults ?? 0}
+            Observer Attached: {liveStatus?.paper_observer_attached == null ? '—' : liveStatus.paper_observer_attached ? 'YES' : 'NO'} &bull; Faults:{' '}
+            {liveStatus?.unresolved_faults?.total_blocking_faults ?? '—'}
           </div>
         </div>
       </div>
@@ -63,20 +63,20 @@ export default function V2AuditTab({ overview, diagnostics, liveStatus }) {
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
             <div className="text-slate-400 text-[11px]">Events Consumed</div>
-            <div className="font-mono font-bold text-white mt-1">{fc.processed_total ?? 0}</div>
+            <div className="font-mono font-bold text-white mt-1">{fc.processed_total ?? '—'}</div>
           </div>
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
             <div className="text-slate-400 text-[11px]">Overflow Drops</div>
-            <div className="font-mono font-bold text-white mt-1">{fc.dropped_overflow_events ?? 0}</div>
+            <div className="font-mono font-bold text-white mt-1">{fc.dropped_overflow_events ?? '—'}</div>
           </div>
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
             <div className="text-slate-400 text-[11px]">Foreign Keys Rejected</div>
-            <div className="font-mono font-bold text-white mt-1">{hygiene.foreign_instrument_rejected_count ?? 0}</div>
+            <div className="font-mono font-bold text-white mt-1">{hygiene.foreign_instrument_rejected_count ?? '—'}</div>
           </div>
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
             <div className="text-slate-400 text-[11px]">p99 Processing / Skew</div>
             <div className="font-mono font-bold text-white mt-1">
-              {fc.processing_lag_p99_ms ?? 0}ms / {fc.cross_leg_skew_p99_ms ?? 0}ms
+              {fc.processing_lag_p99_ms == null ? '—' : `${fc.processing_lag_p99_ms} ms`} / {fc.cross_leg_skew_p99_ms == null ? '—' : `${fc.cross_leg_skew_p99_ms} ms`}
             </div>
           </div>
         </div>
@@ -85,7 +85,9 @@ export default function V2AuditTab({ overview, diagnostics, liveStatus }) {
       {/* Active System Alerts */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2.5">
         <h3 className="text-sm font-bold text-white">Active System Alerts</h3>
-        {alerts.length === 0 ? (
+        {!overview && !diagnostics ? (
+          <div className="text-xs text-slate-400">Alert status unavailable.</div>
+        ) : alerts.length === 0 ? (
           <div className="text-xs text-emerald-400">Zero warnings or degraded safety latches active.</div>
         ) : (
           <div className="space-y-2">

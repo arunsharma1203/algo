@@ -783,7 +783,13 @@ class V2UnifiedEventEngine:
             str(primary_reject_reason or "") if decision_status == "BLOCKED" else "",
         )
         prev_sig = self._last_persisted_opp_sig.get(book_id)
-        if decision_status != "ACCEPTED" and sig_key == prev_sig:
+        audit_book_b_entry = (
+            self.run_mode == "FORWARD_PAPER"
+            and book_id == "V2_BOOK_B_PAID_FLOW"
+            and any(g.get("name") == "VRPRatio" for g in gates)
+            and not any(g.get("name") == "Window" for g in failed_gates)
+        )
+        if decision_status != "ACCEPTED" and sig_key == prev_sig and not audit_book_b_entry:
             return
         self._last_persisted_opp_sig[book_id] = sig_key
 
@@ -803,6 +809,8 @@ class V2UnifiedEventEngine:
             "vix_ltp": (self.latest_vix_q or {}).get("spot_ltp"),
             **(extra_inputs or {}),
         }
+        if audit_book_b_entry:
+            gate_inputs["vrp_evidence"] = dict(self.latest_vrp_telemetry or {})
         contract_id = (
             {
                 "instrument_key": contract.get("instrument_key"),
@@ -824,6 +832,16 @@ class V2UnifiedEventEngine:
             "opt_age_ms": quote.get("l1_book_age_ms") if isinstance(quote, dict) else None,
             "opt_provenance": quote.get("book_provenance") if isinstance(quote, dict) else None,
         }
+        if audit_book_b_entry:
+            for label, payload in (("spot", self.latest_spot_q), ("fut", self.latest_fut_q), ("option", quote)):
+                q = payload or {}
+                quote_ts[label] = {
+                    key: q.get(key) for key in (
+                        "instrument_key", "source_timestamp_ms", "exchange_ltt_ms",
+                        "source_ts_proven", "timestamp_ms", "local_receipt_ts_ms",
+                        "availability_ts_ms", "v2_ingress_ts_ms", "v2_processed_ts_ms",
+                    )
+                }
         opp_id = make_stable_id("osv2_opp", self.run_mode, self.cfg_hash[:12], book_id, bar_ts, decision_status)
         self.store.record_opportunity_idempotent(
             {
@@ -1198,6 +1216,14 @@ class V2UnifiedEventEngine:
                 elapsed_bars_today=ind["bars_count"],
                 prior_history=prior_hist,
             )
+            self.latest_vrp_telemetry.update({
+                "atm_expiry": vrp_exp,
+                "trading_dte": vrp_tdte,
+                "atm_ce_instrument_key": (ce_q_vrp or {}).get("instrument_key"),
+                "atm_pe_instrument_key": (pe_q_vrp or {}).get("instrument_key"),
+                "atm_ce_ts_ms": extract_observed_timestamp_ms(ce_q_vrp, require_depth_ts=False) or None,
+                "atm_pe_ts_ms": extract_observed_timestamp_ms(pe_q_vrp, require_depth_ts=False) or None,
+            })
             dir_bull = bool(ind["tpb_vwap"] and ind["spot_close"] >= ind["tpb_vwap"])
             self.latest_aiml_telemetry = compute_passive_aiml_breach_telemetry(
                 spot_close=ind["spot_close"],

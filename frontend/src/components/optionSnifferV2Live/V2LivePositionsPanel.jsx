@@ -8,14 +8,15 @@ const fmtInr = (val) => {
   return `${n >= 0 ? '+' : '-'}₹${Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
 
-export default function V2LivePositionsPanel({ liveStatus, livePositions, onRefreshAll }) {
+export default function V2LivePositionsPanel({ liveStatus, livePositions, positionsStale = false, onRefreshAll }) {
   const [busyId, setBusyId] = useState('');
   const [err, setErr] = useState('');
 
-  const openPkgs = livePositions?.open_packages || liveStatus?.open_packages || [];
+  const openPkgs = liveStatus?.open_packages ?? livePositions?.open_packages ?? [];
   const closedPkgs = livePositions?.closed_packages || [];
-  const closedTodayCount = Number(livePositions?.closed_today_count ?? 0);
-  const armed = Boolean(liveStatus?.armed);
+  const closedTodayCount = livePositions?.closed_today_count ?? liveStatus?.closed_today_count ?? '—';
+  const armed = liveStatus?.armed === true;
+  const positionsKnown = Array.isArray(liveStatus?.open_packages) || (livePositions && !positionsStale);
 
   const handleExit = async (pkgId) => {
     setBusyId(pkgId);
@@ -60,10 +61,10 @@ export default function V2LivePositionsPanel({ liveStatus, livePositions, onRefr
                 : 'bg-slate-800 text-slate-400 border-slate-700'
             }`}
           >
-            {armed ? `ARMED • ${liveStatus?.live_book_scope}` : 'DISARMED'}
+            {armed ? `ARMED • ${liveStatus.live_book_scope}` : liveStatus?.armed === false ? 'DISARMED' : 'STATUS UNAVAILABLE'}
           </span>
           <span className="px-2 py-0.5 text-[11px] rounded bg-slate-800 text-slate-300 border border-slate-700">
-            Open: {openPkgs.length} &bull; Closed Today: {closedTodayCount} (Total: {closedPkgs.length})
+            Open: {positionsKnown ? openPkgs.length : '—'} &bull; Closed today: {closedTodayCount}
           </span>
         </div>
         <button
@@ -79,9 +80,11 @@ export default function V2LivePositionsPanel({ liveStatus, livePositions, onRefr
 
       {openPkgs.length === 0 && (
         <div className="text-xs text-slate-400">
-          {armed
+          {!positionsKnown
+            ? 'Live positions are unavailable.'
+            : armed
             ? 'Live engine armed — awaiting next validated Book A/B entry signal.'
-            : 'Disarmed — click Arm / Mode in the header to enable live Upstox order execution.'}
+            : 'No open positions recorded by the V2 live ledger.'}
         </div>
       )}
 
@@ -115,10 +118,10 @@ export default function V2LivePositionsPanel({ liveStatus, livePositions, onRefr
                     </td>
                     <td className="py-2 pr-3 font-mono text-amber-300">{p.state}</td>
                     <td className="py-2 pr-3">
-                      {bl.trading_symbol || '—'} ({bl.qty || 0} @ ₹{bl.entry_price || 0})
+                      {bl.trading_symbol ? `${bl.trading_symbol} (${bl.qty ?? '—'} @ ₹${bl.entry_price ?? '—'})` : '—'}
                     </td>
                     <td className="py-2 pr-3">
-                      {sl.trading_symbol ? `${sl.trading_symbol} (-${sl.qty || 0} @ ₹${sl.entry_price || 0})` : '—'}
+                      {sl.trading_symbol ? `${sl.trading_symbol} (-${sl.qty ?? '—'} @ ₹${sl.entry_price ?? '—'})` : '—'}
                     </td>
                     <td className="py-2 text-right">
                       <button

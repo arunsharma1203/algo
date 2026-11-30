@@ -1,7 +1,6 @@
-import { API_BASE } from '../../services/api.js';
+import { V2_PAPER_API_ROOT } from '../../components/optionSnifferV2Live/v2LiveApiClient.js';
 
-// API_BASE already ends with `/api` (e.g. http://localhost:8000/api).
-export const V2_API_ROOT = `${API_BASE}/option-sniffer-advance-v2`;
+export const V2_API_ROOT = V2_PAPER_API_ROOT;
 
 export const V2_ENDPOINTS = Object.freeze({
   overview: '/overview',
@@ -78,6 +77,9 @@ async function fetchOneReadOnlyEndpoint(key, url, { fetchFn, signal, prevEntry }
       ];
     }
     const json = await res.json();
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      throw new Error(`Invalid response from ${url}`);
+    }
     const fetchedAt = nowIstClockLabel();
     return [
       key,

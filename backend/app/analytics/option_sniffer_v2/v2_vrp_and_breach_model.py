@@ -195,6 +195,8 @@ def load_prior_nifty_daily_history_readonly(
     rvs = [float(x["rv_ann_pct"]) for x in ordered if x.get("rv_ann_pct") is not None]
     closes = [float(x["spot_close"]) for x in ordered if x.get("spot_close") is not None]
     vixes = [float(x["vix_close"]) for x in ordered if x.get("vix_close") is not None and float(x["vix_close"]) > 0.0]
+    if hasattr(ledger_db, "get_prior_vix_closes"):
+        vixes = ledger_db.get_prior_vix_closes(current_session_date)
 
     rv1 = rvs[-1] if len(rvs) >= 1 else None
     rv5 = (sum(rvs[-5:]) / 5.0) if len(rvs) >= 5 else None
@@ -252,6 +254,7 @@ def load_prior_nifty_daily_history_readonly(
         "rv20": round(rv20, 4) if rv20 is not None else None,
         "sma20": round(sma20, 4) if sma20 is not None else None,
         "vix_sma10": round(vix_sma10, 4) if vix_sma10 is not None else None,
+        "vix_prior_sessions_count": len(vixes[-10:]),
         "overnight_rv20_pct": overnight_rv20_pct,
         "overnight_rv20_raw_pct": overnight_rv20_raw_pct,
         "overnight_gaps_count": overnight_gaps_count,
@@ -459,6 +462,7 @@ def compute_passive_aiml_breach_telemetry(
             "advisory_gate_applied": False,
             "p_breach": None,
             "status": "MISSING_" + ("_".join(missing) if missing else "FEATURES"),
+            "vix_prior_sessions_count": prior_history.get("vix_prior_sessions_count"),
         }
 
     weights = load_frozen_v2_model_weights()

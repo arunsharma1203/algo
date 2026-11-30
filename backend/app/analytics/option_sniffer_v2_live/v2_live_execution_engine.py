@@ -855,10 +855,9 @@ class V2LiveExecutionEngine:
         open_pkgs = self.store.list_packages(states=OPEN_LIKE_PACKAGE_STATES)
         closed_pkgs = self.store.list_packages(states=["CLOSED"], limit=50)
         today = now_ist_date()
-        daily_realized = round(
-            sum(float(p.get("realized_net_inr") or 0.0) for p in closed_pkgs if p.get("session_date") == today),
-            2,
-        )
+        today_start_ms = parse_ist_timestamp_ms(f"{today} 00:00:00")
+        closed_today = self.store.closed_trade_totals(today_start_ms, today_start_ms + 86_400_000)
+        daily_realized = closed_today["net_inr"]
         # Never call broker REST on read-only status when no open packages or cold DB
         daily_unrealized, has_unpriced = self._estimate_open_live_mtm_inr(
             open_pkgs, allow_broker_fallback=False
@@ -896,6 +895,7 @@ class V2LiveExecutionEngine:
             "open_packages": open_pkgs,
             "open_package_count": len(open_pkgs),
             "closed_package_count": len(closed_pkgs),
+            "closed_today_count": closed_today["count"],
             "position_collisions": list(self._last_position_collisions),
             "daily_realized_net_inr": daily_realized,
             "daily_unrealized_mtm_inr": daily_unrealized,
@@ -929,6 +929,9 @@ class V2LiveExecutionEngine:
                     self._cached_margin_as_of_iso = now_ist_iso()
                     self._cached_margin_epoch = now_mono
                     source = "LIVE_BROKER"
+                else:
+                    err_msg = "Broker response did not include available margin"
+                    source = "CACHED_AUDIT" if self._cached_available_margin_inr is not None else "UNAVAILABLE"
             except Exception as exc:
                 err_msg = str(exc)
                 source = "CACHED_AUDIT" if self._cached_available_margin_inr is not None else "UNAVAILABLE"
@@ -960,11 +963,12 @@ class V2LiveExecutionEngine:
         open_pkgs = self.store.list_packages(states=OPEN_LIKE_PACKAGE_STATES)
         closed_pkgs = self.store.list_packages(states=["CLOSED"], limit=100)
         today = now_ist_date()
+        today_start_ms = parse_ist_timestamp_ms(f"{today} 00:00:00")
         return {
             "db_exists": self.store.db_exists(),
             "open_packages": open_pkgs,
             "closed_packages": closed_pkgs,
-            "closed_today_count": sum(1 for p in closed_pkgs if p.get("session_date") == today),
+            "closed_today_count": self.store.closed_trade_totals(today_start_ms, today_start_ms + 86_400_000)["count"],
             "recent_intents": self.store.list_intents(limit=100),
             "unresolved_faults": self.store.count_unresolved_faults(),
         }

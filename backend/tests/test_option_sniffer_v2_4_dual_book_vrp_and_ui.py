@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from typing import Any, Dict, List
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -133,6 +134,105 @@ class TestV24DualBookVRPAndUI(unittest.TestCase):
         self.assertIn("book_performance_split", ov)
         self.assertTrue(ov["aiml_passive_telemetry"]["passive_only"])
         self.assertFalse(ov["aiml_passive_telemetry"]["advisory_gate_applied"])
+
+    def test_vix_history_uses_prior_v2_closes_without_counting_replay_duplicates(self) -> None:
+        store = V2LedgerStore(self.paper_db)
+        prior_days = [16, 17, 18, 19, 20, 23, 25, 26, 27, 30]
+
+        def save_bar(day, mode, value, hm="15:29", decision_ts=None):
+            dt = f"2026-11-{day:02d}"
+            bar_ts = f"{dt} {hm}:00"
+            bar_close = parse_ist_timestamp_ms(bar_ts) + 60_000
+            store.save_completed_bar({
+                "run_mode": mode, "config_hash": self.cfg_hash, "session_date": dt, "bar_open_ts": bar_ts,
+                "spot_o": 25800, "spot_h": 25810, "spot_l": 25790, "spot_c": 25800,
+                "vix_c": value, "bar_close_ts_ms": bar_close,
+                "decision_ts_ms": bar_close if decision_ts is None else decision_ts,
+            })
+
+        for i, day in enumerate(prior_days):
+            save_bar(day, "REPLAY_V2_2_CAUSAL", 15.0 + i / 10)
+            save_bar(day, "STRESS_V2_2_2X_CHARGES", 50.0)
+        save_bar(25, "FORWARD_PAPER", 17.0)
+        save_bar(24, "FORWARD_PAPER", 60.0)
+        save_bar(27, "FORWARD_PAPER", 61.0, "15:28")
+        save_bar(30, "FORWARD_PAPER", 62.0, decision_ts=parse_ist_timestamp_ms("2026-12-01 09:45:00"))
+        before = load_prior_nifty_daily_history_readonly(store, "2026-11-30", market_db_path=self.paper_db + ".absent")
+        self.assertEqual(before["vix_prior_sessions_count"], 9)
+        self.assertIsNone(before["vix_sma10"])
+        after = load_prior_nifty_daily_history_readonly(store, "2026-12-01", market_db_path=self.paper_db + ".absent")
+        self.assertEqual(after["vix_prior_sessions_count"], 10)
+        self.assertEqual(after["vix_sma10"], 15.59)
+
+    def test_forward_book_b_keeps_repeated_rejections_with_vrp_and_quote_evidence(self) -> None:
+        svc = OptionSnifferV2Service(db_path=self.paper_db)
+        svc.store.ensure_initialized()
+        engine = svc.unified_engine
+        dt = "2026-11-30"
+        source_ms = parse_ist_timestamp_ms(f"{dt} 12:10:59")
+        engine.latest_spot_q = {
+            "spot_ltp": 25800,
+            "exchange_ltt_ms": source_ms,
+            "v2_ingress_ts_ms": source_ms + 120,
+            "v2_processed_ts_ms": source_ms + 150,
+        }
+        engine.latest_vrp_telemetry = {"vrp_ratio": 1.55, "vrp_ratio_horizon_matched": 1.22}
+        for hm in ("12:11", "12:12"):
+            bar_ts = f"{dt} {hm}:00"
+            engine._record_opportunity_with_dedup(
+                session_date=dt, bar_ts=bar_ts, eval_hhmm=int(hm.replace(":", "")),
+                decision_ts_ms=parse_ist_timestamp_ms(bar_ts) + 60_000,
+                book_id="V2_BOOK_B_PAID_FLOW", candidate_variant="TEST", direction="CE",
+                decision_status="REJECTED", primary_reject_reason="VRPRatio:1.55",
+                gates=[{"name": "Window", "passed": True}, {"name": "VRPRatio", "passed": False}],
+                ind={}, extra_inputs={}, contract=None, quote=None, sig_obj={},
+            )
+        rows = svc.store.load_opportunities(book_id="V2_BOOK_B_PAID_FLOW")
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row["gate_inputs"]["vrp_evidence"], engine.latest_vrp_telemetry)
+            self.assertEqual(row["quote_timestamps"]["spot_ts_ms"], source_ms)
+            self.assertEqual(row["quote_timestamps"]["spot"]["v2_ingress_ts_ms"], source_ms + 120)
+            self.assertEqual(row["quote_timestamps"]["spot"]["v2_processed_ts_ms"], source_ms + 150)
+
+    def test_filtered_signal_fallback_reports_trigger_without_claiming_acceptance(self) -> None:
+        svc = OptionSnifferV2Service(db_path=self.paper_db)
+        svc.store.ensure_initialized()
+        for dt in ("2026-11-26", "2026-11-27"):
+            svc.store.record_signal_idempotent({
+                "signal_id": dt, "run_mode": "FORWARD_PAPER", "config_hash": svc.config_hash,
+                "session_date": dt, "bar_ts": f"{dt} 11:30:00",
+                "decision_ts_ms": parse_ist_timestamp_ms(f"{dt} 11:31:00"),
+                "book_id": "V2_BOOK_B_PAID_FLOW", "candidate_variant": "TEST",
+                "direction": "CE", "status": "TRIGGERED", "gates": [], "provenance": {},
+            })
+        result = svc.get_opportunities(session_date="2026-11-26", book_id="V2_BOOK_B_PAID_FLOW", limit=1)
+        self.assertEqual(result["source"], "PERSISTED_SIGNAL_LEDGER")
+        self.assertEqual(result["summary_by_status"], {"TRIGGERED": 1})
+        self.assertEqual(result["rows"][0]["session_date"], "2026-11-26")
+
+    def test_live_dashboard_realized_pnl_uses_exit_date(self) -> None:
+        engine = V2LiveExecutionEngine(
+            db_path=self.live_db, broker_client=MockV2BrokerClient(),
+            log_pin_on_boot=False, async_observer_dispatch=False,
+        )
+        engine.store.ensure_initialized()
+        for pkg_id, exit_date, net in (("before", "2026-11-27", 500.0), ("today", "2026-11-30", -120.0)):
+            engine.store.upsert_package({
+                "live_package_id": pkg_id, "signal_id": pkg_id,
+                "session_date": "2026-11-26", "book_id": "V2_BOOK_B_PAID_FLOW",
+                "protocol_profile_id": "TEST", "structure": "SINGLE_LONG", "state": "CLOSED",
+                "entry_ts_ms": parse_ist_timestamp_ms("2026-11-26 11:30:00"),
+                "exit_ts_ms": parse_ist_timestamp_ms(f"{exit_date} 13:00:00"),
+                "realized_net_inr": net,
+            })
+        with patch("app.analytics.option_sniffer_v2_live.v2_live_execution_engine.now_ist_date", return_value="2026-11-30"):
+            status = engine.get_status(include_paper_baseline=False, include_pin=False)
+            positions = engine.get_positions()
+        self.assertEqual(status["daily_realized_net_inr"], -120.0)
+        self.assertEqual(status["closed_today_count"], 1)
+        self.assertEqual(positions["closed_today_count"], 1)
+        self.assertEqual(positions["closed_packages"][0]["live_package_id"], "today")
 
     def test_02_vrp_ratio_gate_and_passive_aiml_fail_closed(self) -> None:
         store = V2LedgerStore(self.paper_db, auto_create=False)

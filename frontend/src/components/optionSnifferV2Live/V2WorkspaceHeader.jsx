@@ -40,6 +40,7 @@ export default function V2WorkspaceHeader({
   overview,
   endpoints,
   liveStatus,
+  openLiveCount,
   fundsPreview,
   isLoading,
   onRefreshAll,
@@ -48,7 +49,8 @@ export default function V2WorkspaceHeader({
   const [busyAction, setBusyAction] = useState('');
   const [actionError, setActionError] = useState('');
 
-  const armed = Boolean(liveStatus?.armed);
+  const liveStatusKnown = typeof liveStatus?.armed === 'boolean';
+  const armed = liveStatus?.armed === true;
   const liveScope = liveStatus?.live_book_scope || 'PAPER_ONLY';
   const scopeToStrategy = (sc) =>
     sc === 'BOOK_A_ONLY' ? 'BOOK_A_ONLY' : sc === 'BOOK_B_ONLY' ? 'BOOK_B_ONLY' : 'AUTO';
@@ -57,8 +59,7 @@ export default function V2WorkspaceHeader({
   const activeLots = armed
     ? Number(liveStatus?.max_lots_per_book || liveStatus?.arm_state?.max_lots_per_book || 1)
     : Number(overview?.lots_per_book || 1);
-  const availMargin =
-    fundsPreview?.available_margin_inr ?? liveStatus?.available_margin_inr ?? null;
+  const availMargin = fundsPreview?.error ? null : fundsPreview?.available_margin_inr;
 
   const collectorState = overview?.collection_status?.collector_state || 'STANDBY_NOT_STARTED';
   const isCollectorRunning =
@@ -67,12 +68,13 @@ export default function V2WorkspaceHeader({
     collectorState === 'IDLE_NO_RECENT_EVENTS' ||
     collectorState === 'STANDBY_STREAM_INACTIVE' ||
     collectorState === 'DEGRADED_BOOKING_FAULT';
-  const hasOpenLivePositions = Number(liveStatus?.open_package_count || 0) > 0;
+  const hasOpenLivePositions = Number(liveStatus?.open_package_count ?? openLiveCount ?? 0) > 0;
   const isBookingHalted = Boolean(overview?.collection_status?.booking_halted);
 
   const schemaMismatch = Boolean(overview && !overview.v2_release_version);
   const overviewUnavailable = Boolean(endpoints?.overview?.unavailable);
   const overviewStale = Boolean(endpoints?.overview?.stale);
+  const paperSettingsUnavailable = !liveStatusKnown || (!armed && (!overview || overviewStale || schemaMismatch));
 
   const runAction = async (key, fn) => {
     setBusyAction(key);
@@ -130,13 +132,19 @@ export default function V2WorkspaceHeader({
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${
               armed
                 ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                : liveStatusKnown
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  : 'bg-slate-800 text-slate-300 border-slate-700'
             }`}
           >
             {armed ? <ShieldAlert className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
-            {armed
-              ? `LIVE ARMED • ${liveScope} (${activeLots}L)`
-              : `SIMULATION • ${activeStrategyMode} (${activeLots}L)`}
+            {!liveStatusKnown
+              ? 'LIVE STATUS UNAVAILABLE'
+              : armed
+                ? `LIVE ARMED • ${liveScope} (${activeLots}L)`
+                : overview
+                  ? `SIMULATION • ${activeStrategyMode} (${activeLots}L)`
+                  : 'SIMULATION SETTINGS UNAVAILABLE'}
           </span>
 
           {availMargin !== null && availMargin !== undefined && (
@@ -156,7 +164,7 @@ export default function V2WorkspaceHeader({
                 <button
                   key={m.id}
                   type="button"
-                  disabled={Boolean(busyAction)}
+                  disabled={Boolean(busyAction) || paperSettingsUnavailable}
                   title={armed ? 'Click to confirm live book change via PIN modal' : `Route evaluation to ${m.label}`}
                   onClick={() => handleStrategySelect(m.id)}
                   className={`px-2.5 py-1 text-xs font-semibold rounded-md transition ${
@@ -182,8 +190,8 @@ export default function V2WorkspaceHeader({
                 <button
                   key={l}
                   type="button"
-                  disabled={Boolean(busyAction)}
-                  title={armed ? 'Click to adjust live lot size via PIN modal' : `Set V2 lot multiplier to ${l} lot (${l * 65} qty)`}
+                  disabled={Boolean(busyAction) || paperSettingsUnavailable}
+                  title={armed ? 'Click to adjust live lot size via PIN modal' : `Set V2 lot multiplier to ${l}`}
                   onClick={() => handleLotSelect(l)}
                   className={`px-2 py-1 text-xs font-semibold rounded-md transition ${
                     active
@@ -200,7 +208,7 @@ export default function V2WorkspaceHeader({
           </div>
 
           {/* Start Collector / Reconcile Booking Fault */}
-          {!isCollectorRunning && (
+          {overview && !overviewStale && !isCollectorRunning && (
             <button
               type="button"
               disabled={Boolean(busyAction)}
@@ -277,7 +285,7 @@ export default function V2WorkspaceHeader({
         <div className="px-4 py-2 bg-amber-950/60 border-b border-amber-700/70 text-xs text-amber-200 flex items-center justify-between gap-2">
           <span>
             {schemaMismatch
-              ? 'Backend service (:8000) is running a prior API build without v2.4.1 fields — reload :8000 to activate Book A Intraday, VRP telemetry & Strategy routing.'
+              ? 'The connected backend does not expose the expected V2 fields. Check the backend URL and deployed version.'
               : overviewUnavailable
               ? `V2 API unreachable (${endpoints?.overview?.error || 'HTTP error'}). Start or check backend :8000.`
               : `Showing cached telemetry (as of ${endpoints?.overview?.asOfIst || 'prior poll'}) — latest poll failed: ${endpoints?.overview?.error || 'error'}.`}

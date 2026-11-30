@@ -1076,7 +1076,11 @@ class OptionSnifferV2Service:
                     res_ev = self.unified_engine.ingest_event(
                         kind=env["kind"],
                         symbol_or_key=env["symbol_or_key"],
-                        payload=env["payload"],
+                        payload={
+                            **env["payload"],
+                            "v2_ingress_ts_ms": env["receipt_ts_ms"],
+                            "v2_processed_ts_ms": int(time.time() * 1000),
+                        },
                         availability_ts_ms=avail_ms,
                         uncertainty_blocks=blocks,
                     )
@@ -1891,8 +1895,8 @@ class OptionSnifferV2Service:
                         **enriched,
                         "unpriced_age_ms": age_unpriced,
                         "mark_age_ms": mark_age,
-                        "fresh_executable_mark_inr": (None if is_unpriced else p.get("last_mark_net_pnl_inr")),
-                        "fresh_mark_ts_ms": (None if is_unpriced else p.get("last_mark_ts_ms")),
+                        "fresh_executable_mark_inr": None if is_stale else p.get("last_mark_net_pnl_inr"),
+                        "fresh_mark_ts_ms": None if is_stale else p.get("last_mark_ts_ms"),
                         "is_stale_mark": is_stale,
                         "conservative_stress_estimate_inr": stress_est,
                         "conservative_worst_loss_inr": stress_est,
@@ -2117,15 +2121,12 @@ class OptionSnifferV2Service:
                 run_mode="FORWARD_PAPER",
                 config_hash=self.config_hash,
                 limit=limit,
+                session_date=session_date,
+                book_id=book_id,
             )
             fallback_rows: List[Dict[str, Any]] = []
             for s in sig_rows:
-                if session_date and str(s.get("session_date") or "") != str(session_date):
-                    continue
-                if book_id and str(s.get("book_id") or "") != str(book_id):
-                    continue
                 st_sig = str(s.get("status") or "").upper()
-                dec_st = "ACCEPTED" if st_sig == "TRIGGERED" else (st_sig or "RECORDED")
                 fallback_rows.append(
                     {
                         "opportunity_id": s["signal_id"],
@@ -2135,7 +2136,7 @@ class OptionSnifferV2Service:
                         "book_id": s.get("book_id"),
                         "candidate_variant": s.get("candidate_variant"),
                         "direction": s.get("direction"),
-                        "decision_status": dec_st,
+                        "decision_status": st_sig or "RECORDED",
                         "primary_reject_reason": s.get("reject_reason") or "SIGNAL_TRIGGERED_FORWARD_LEDGER",
                         "execution_availability": "PERSISTED_FORWARD_SIGNAL",
                         "gate_inputs": s.get("provenance") or {},
@@ -2153,7 +2154,7 @@ class OptionSnifferV2Service:
         for r in rows:
             st = str(r.get("decision_status") or "UNKNOWN")
             by_status[st] = by_status.get(st, 0) + 1
-            rsn = str(r.get("primary_reject_reason") or "ACCEPTED")
+            rsn = str(r.get("primary_reject_reason") or st)
             by_reason[rsn] = by_reason.get(rsn, 0) + 1
             av = str(r.get("execution_availability") or "UNKNOWN")
             by_avail[av] = by_avail.get(av, 0) + 1

@@ -11,11 +11,11 @@ const fmtNum = (val, digits = 2, suffix = '') => {
   return `${Number(val).toFixed(digits)}${suffix}`;
 };
 
-export default function V2OverviewTab({ overview, liveStatus, fundsPreview }) {
+export default function V2OverviewTab({ overview, liveStatus, fundsPreview, isLoading }) {
   if (!overview) {
     return (
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 text-sm text-slate-400">
-        Loading Option Sniffer Advance V2 overview telemetry...
+        {isLoading ? 'Loading Option Sniffer Advance V2 overview…' : 'V2 overview is unavailable.'}
       </div>
     );
   }
@@ -36,8 +36,7 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview }) {
   const lots = armed
     ? Number(liveStatus?.max_lots_per_book || liveStatus?.arm_state?.max_lots_per_book || 1)
     : Number(overview?.lots_per_book || 1);
-  const availMargin =
-    fundsPreview?.available_margin_inr ?? liveStatus?.available_margin_inr ?? null;
+  const availMargin = fundsPreview?.error ? null : fundsPreview?.available_margin_inr ?? null;
   const effReserveCap = Number(
     overview?.effective_max_capital_reserved_inr ?? fwd.effective_max_capital_reserved_inr ?? 110000 * lots
   );
@@ -50,10 +49,14 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview }) {
       ? 'text-emerald-400'
       : 'text-amber-400';
 
-  const realizedNet = Number(fwd.net_pnl_inr || 0);
-  const liveNet = Number(liveStatus?.daily_combined_net_inr || 0);
-  const displayNet = armed ? liveNet : realizedNet;
-  const eqNow = Number(fwd.marked_equity_inr ?? fwd.realized_equity_inr ?? 200000);
+  const realizedNet = fwd.net_pnl_inr;
+  const hasLivePositions = (liveStatus?.open_package_count ?? 0) > 0;
+  const showLivePnL = armed || hasLivePositions || (liveStatus?.closed_today_count ?? 0) > 0;
+  const unpricedLive = liveStatus?.daily_unrealized_mtm_unpriced === true;
+  const liveNet = unpricedLive ? liveStatus?.daily_realized_net_inr : liveStatus?.daily_combined_net_inr;
+  const displayNet = showLivePnL ? liveNet : realizedNet;
+  const eqNow = fwd.marked_equity_inr ?? fwd.realized_equity_inr;
+  const displayCapital = armed || hasLivePositions ? availMargin : eqNow;
 
   return (
     <div className="space-y-5">
@@ -61,26 +64,26 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview }) {
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">
-            {armed ? 'Live Daily Net P&L' : 'Simulated Net P&L'}
+            {showLivePnL ? (unpricedLive ? 'Live Realized P&L Today' : 'Live Daily Net P&L') : 'Simulated Net P&L'}
           </div>
           <div className={`text-xl font-bold mt-1 ${displayNet >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
             {fmtInr(displayNet)}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            {armed
-              ? `${liveStatus?.open_package_count || 0} open • ${liveStatus?.closed_package_count || 0} closed live (Sim ${fmtInr(realizedNet)})`
+            {showLivePnL
+              ? `${liveStatus.open_package_count ?? '—'} open • ${liveStatus.closed_today_count ?? '—'} closed today${unpricedLive ? ' • Open MTM unavailable' : ''}`
               : `${fwd.closed_trades || 0} closed • ${fwd.open_count || 0} open`}
           </div>
         </div>
 
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">
-            {armed ? 'Broker Margin Available' : `Capital & Sim MTM (${lots}L)`}
+            {armed || hasLivePositions ? 'Broker Margin Available' : `Capital & Sim MTM (${lots}L)`}
           </div>
           <div className="text-xl font-bold text-white mt-1">
-            {armed && availMargin !== null && availMargin !== undefined
-              ? `₹${Number(availMargin).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-              : `₹${eqNow.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+            {displayCapital == null
+              ? 'Unavailable'
+              : `₹${Number(displayCapital).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
             {armed
@@ -137,8 +140,9 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview }) {
         <div className="bg-amber-950/30 border border-amber-500/40 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs text-amber-200">
             <span className="font-bold">LIVE ARMED ({liveStatus.live_book_scope} &bull; {lots}L):</span>{' '}
-            Open Live: {liveStatus.open_package_count || 0} &bull; Closed Live: {liveStatus.closed_package_count || 0} &bull; Live Daily Net:{' '}
-            <span className="font-semibold">{fmtInr(liveStatus.daily_combined_net_inr)}</span>
+            Open Live: {liveStatus.open_package_count ?? '—'} &bull; Closed Today: {liveStatus.closed_today_count ?? '—'} &bull;{' '}
+            {unpricedLive ? 'Realized (open MTM unavailable)' : 'Live Daily Net'}:{' '}
+            <span className="font-semibold">{fmtInr(liveNet)}</span>
           </div>
           <div className="text-[11px] text-amber-300">
             Min Margin Floor ({lots}L): &#8377;{Number(liveStatus.min_required_margin_inr || 0).toLocaleString('en-IN')}
@@ -262,7 +266,9 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview }) {
             <strong>
               {aiml.p_breach !== null && aiml.p_breach !== undefined
                 ? `${(Number(aiml.p_breach) * 100).toFixed(1)}%`
-                : aiml.status || 'Awaiting Live Bar'}
+                : aiml.status === 'MISSING_VIX_10D_HISTORY' && Number.isInteger(aiml.vix_prior_sessions_count)
+                  ? `Awaiting VIX history (${aiml.vix_prior_sessions_count}/10 prior sessions)`
+                  : aiml.status || 'Awaiting Live Bar'}
             </strong>
           </span>
         </div>
