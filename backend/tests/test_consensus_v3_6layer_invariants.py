@@ -581,18 +581,128 @@ class TestConsensusV3SixLayerInvariants(unittest.TestCase):
                 self.assertTrue(st_day2["mode_margin_ok"])
 
             # If broker rejects SELL exit (e.g., DDPI/TPIN missing), position MUST become EXIT_RETRY_PENDING (NEVER silently CLOSED)!
-            with patch.object(bridge, "_route_upstox_equity_order", return_value={"routed": False, "state": "REJECTED", "error": "EDIS_TPIN_REQUIRED"}):
+            with patch("app.analytics.consensus_v3.arena_execution_bridge.datetime", wraps=datetime) as clock, \
+                 patch("app.data.market_provider.get_live_quote_with_meta", return_value={"price": 945.0}), \
+                 patch.object(bridge, "_route_upstox_equity_order", return_value={"routed": False, "state": "REJECTED", "error": "EDIS_TPIN_REQUIRED"}):
+                clock.now.return_value = datetime(2026, 10, 20, 10, 20)
                 ex_fail = bridge.manual_exit_position(live_pid, reason="TEST_EXIT")
                 self.assertEqual(ex_fail["status"], "EXIT_RETRY_PENDING")
                 open_after_fail = bridge.get_positions_and_reservations()["open_positions"]
                 self.assertEqual(len(open_after_fail), 1)
-                self.assertEqual(open_after_fail[0]["status"], "EXIT_RETRY_PENDING")
+                original_shares = open_after_fail[0]["shares"]
 
-            # Retry exit once DDPI/TPIN is authorized -> routes cleanly EVEN WHILE DISARMED (`is_exit=True`) and closes!
-            with patch.object(bridge, "_route_upstox_equity_order", return_value={"routed": True, "state": "SUBMITTED", "broker_order_id": "UPX_SELL_1", "avg_fill_price": 945.0}):
-                ex_ok = bridge.manual_exit_position(live_pid, reason="TEST_EXIT_RETRY")
-                self.assertEqual(ex_ok["status"], "CLOSED")
-                self.assertGreater(ex_ok["net_pnl_inr"], 700.0)
+            quotes = {"LAURUSLABS.NS": {"price": 945.0}}
+            retry_time = datetime(2026, 10, 20, 10, 21)
+            ack = {"routed": True, "state": "SUBMITTED", "broker_order_id": "UPX_SELL_1", "avg_fill_price": 945.0}
+            with patch.object(bridge, "_route_upstox_equity_order", return_value=ack) as submit:
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, retry_time)["closed"], 0)
+                submit.assert_called_once()
+                self.assertTrue(submit.call_args.kwargs["is_exit"])
+                self.assertEqual(submit.call_args.kwargs["shares"], original_shares)
+                self.assertEqual(bridge.get_arena_accounting()["realized_pnl_inr"], 0.0)
+
+            # A new bridge must recover the same order without sending the original quantity again.
+            bridge = ConsensusArenaExecutionBridge(db_path=db_p, session_id="live_suite")
+            self.assertTrue(bridge.simulation_mode)
+            terminal = {"order_id": "UPX_SELL_1", "status": "cancelled", "filled_quantity": 3, "average_price": 945.0}
+            with patch.object(bridge, "_route_upstox_equity_order") as submit, \
+                 patch.object(bridge, "_fetch_upstox_day_orders_map") as book:
+                book.return_value = ({"UPX_SELL_1": {**terminal, "status": "open"}}, {})
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, retry_time + timedelta(minutes=1))["closed"], 0)
+                book.return_value = ({"UPX_SELL_1": {**terminal, "average_price": None}}, {})
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, retry_time + timedelta(minutes=2))["closed"], 0)
+                book.return_value = ({"UPX_SELL_1": terminal}, {})
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, retry_time + timedelta(minutes=3))["closed"], 0)
+                submit.assert_not_called()
+
+                submit.return_value = {
+                    "routed": True, "state": "SUBMITTED", "broker_order_id": "UPX_SELL_2",
+                    "broker_order": {
+                        "order_id": "UPX_SELL_2", "status": "complete", "transaction_type": "SELL",
+                        "filled_quantity": original_shares - 3, "average_price": 955.0,
+                    },
+                }
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, retry_time + timedelta(minutes=4))["closed"], 1)
+                submit.assert_called_once()
+                self.assertEqual(submit.call_args.kwargs["shares"], original_shares - 3)
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, retry_time + timedelta(minutes=5))["closed"], 0)
+                submit.assert_called_once()
+            with bridge._conn() as conn:
+                closed = conn.execute("SELECT * FROM consensus_v3_positions WHERE position_id = ?", (live_pid,)).fetchone()
+                realized = conn.execute(
+                    "SELECT realized_pnl_inr FROM consensus_v3_arena_state WHERE session_id = ?", (bridge.live_session_id,),
+                ).fetchone()[0]
+            self.assertEqual(closed["exit_reason"], "TEST_EXIT")
+            self.assertAlmostEqual(closed["exit_price"], (3 * 945.0 + (original_shares - 3) * 955.0) / original_shares)
+            self.assertGreater(realized, 700.0)
+            self.assertEqual(realized, closed["net_pnl_inr"])
+
+    def test_live_stop_recovery_from_saved_bars_and_unknown_acknowledgement(self):
+        import json
+        import requests
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_p = os.path.join(tmp, "downtime.db")
+            _seed_synthetic_fno_db(db_p)
+            bridge = ConsensusArenaExecutionBridge(db_path=db_p, session_id="downtime")
+            with bridge._conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO consensus_v3_positions (
+                        position_id, session_id, book, product_type, ticker, symbol, instrument_key,
+                        direction, shares, entry_price, invested_notional_inr, stop_loss_px,
+                        execution_env, current_price, entry_time
+                    ) VALUES (
+                        'cnc', ?, 'BOOK1_SWING_CNC_CORE', 'CNC', 'TEST.NS', 'TEST', 'NSE_EQ|TEST',
+                        'BUY', 10, 100, 1000, 95, 'LIVE_UPSTOX', 100, '2026-10-19 10:15:00'
+                    ), (
+                        'mis', ?, 'BOOK2_INTRADAY_MIS_SNIFFER', 'MIS', 'TESTMIS.NS', 'TESTMIS', 'NSE_EQ|TESTMIS',
+                        'SELL', 10, 100, 1000, 105, 'LIVE_UPSTOX', 100, '2026-10-19 10:15:00'
+                    )
+                    """,
+                    (bridge.live_session_id, bridge.live_session_id),
+                )
+                conn.execute("INSERT INTO ohlcv VALUES ('TEST.NS', '2026-10-20 10:00:00', '15m', 97, 98, 92, 97, 10000)")
+
+            monday = datetime(2026, 10, 26, 9, 20)
+            quotes = {"TEST.NS": {"price": 99}, "TESTMIS.NS": {"price": 100}}
+            persisted_tags = []
+
+            def timeout_after_checking_persisted_attempt(_url, **_kwargs):
+                with bridge._conn() as conn:
+                    row = conn.execute("SELECT details_json FROM consensus_v3_positions WHERE position_id = 'cnc'").fetchone()
+                persisted_tags.append(json.loads(row[0])["live_exit"]["attempt"]["tag"])
+                raise requests.Timeout("simulated transport timeout")
+
+            with patch("app.analytics.option_sniffer.option_live_adapter.get_option_live_adapter") as adapter, \
+                 patch("app.data.upstox_provider.get_upstox_config", return_value={"algo_token": "fixture-only"}), \
+                 patch("app.data.upstox_provider.get_upstox_limiter"), \
+                 patch("app.data.market_provider.get_live_quote_with_meta", return_value={"price": 99.0, "is_realtime": True}), \
+                 patch("requests.post", side_effect=timeout_after_checking_persisted_attempt) as submit:
+                adapter.return_value.get_proxy_url.return_value = None
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, monday)["closed"], 0)
+                submit.assert_called_once()
+                self.assertEqual(submit.call_args.kwargs["json"]["instrument_token"], "NSE_EQ|TEST")
+                tag = submit.call_args.kwargs["json"]["tag"]
+                self.assertEqual(persisted_tags, [tag])
+            bridge = ConsensusArenaExecutionBridge(db_path=db_p, session_id="downtime")
+            with patch.object(bridge, "_route_upstox_equity_order") as submit, \
+                 patch.object(bridge, "_fetch_upstox_day_orders_map") as book:
+                book.return_value = ({}, {})
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, monday + timedelta(minutes=1))["closed"], 0)
+                fill = {"order_id": "UPX_RECOVERED", "tag": tag, "status": "complete", "filled_quantity": 10, "average_price": 98.7}
+                book.return_value = ({}, {tag: {**fill, "transaction_type": "BUY"}})
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, monday + timedelta(minutes=2))["closed"], 0)
+                book.return_value = ({}, {tag: {**fill, "transaction_type": "SELL"}})
+                self.assertEqual(bridge.reconcile_orders_and_positions(quotes, monday + timedelta(minutes=3))["closed"], 1)
+                submit.assert_not_called()
+            with bridge._conn() as conn:
+                cnc, mis = conn.execute("SELECT * FROM consensus_v3_positions ORDER BY position_id").fetchall()
+            self.assertEqual(cnc["exit_reason"], "STRUCTURAL_STOP_HIT")
+            self.assertEqual(cnc["exit_price"], 98.7)
+            self.assertEqual(mis["status"], "EXIT_RETRY_PENDING")
+            self.assertIn("PRIOR_SESSION_MIS_VERIFY_BROKER_POSITION", mis["exit_reason"])
 
     def test_intracycle_institutional_breakdown_and_finbert_shock_sentinel(self):
         from unittest.mock import patch

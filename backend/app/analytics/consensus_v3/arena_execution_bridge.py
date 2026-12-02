@@ -2049,7 +2049,9 @@ class ConsensusArenaExecutionBridge:
 
             if live_q_px is not None:
                 eff_px = live_q_px
-            elif not is_exit and not is_emergency:
+            elif is_exit:
+                return {"routed": False, "state": "MISSING_LIVE_QUOTE", "broker_order_id": None}
+            elif not is_emergency:
                 err_q = f"Live Upstox quote unavailable for {ticker}; refusing stale-price MARKET entry"
                 with self._conn() as conn:
                     conn.execute(
@@ -2131,6 +2133,8 @@ class ConsensusArenaExecutionBridge:
         state = "SUBMITTED"
         broker_oid = None
         avg_fill_px = None
+        broker_order = None
+        dispatched = False
         rej = None
         try:
             import requests
@@ -2156,8 +2160,10 @@ class ConsensusArenaExecutionBridge:
 
             http_resp = None
             last_exc = None
-            for host in ("https://api-hft.upstox.com", "https://api.upstox.com"):
+            hosts = ("https://api-hft.upstox.com",) if is_exit else ("https://api-hft.upstox.com", "https://api.upstox.com")
+            for host in hosts:
                 try:
+                    dispatched = True
                     http_resp = requests.post(
                         f"{host}/v2/order/place",
                         headers=headers,
@@ -2169,6 +2175,8 @@ class ConsensusArenaExecutionBridge:
                         break
                 except requests.Timeout as te:
                     last_exc = te
+                    if is_exit:
+                        break  # Reconcile the persisted tag before any replacement.
                     # Ambiguous timeout guard: check orderbook by tag BEFORE retrying so we never double-buy/sell!
                     _, by_tag = self._fetch_upstox_day_orders_map(force=True)
                     matched = by_tag.get(tag)
@@ -2186,7 +2194,13 @@ class ConsensusArenaExecutionBridge:
                 resp = http_resp.json() if http_resp.content else {}
                 broker_oid = str((resp or {}).get("data", {}).get("order_id") or "")
                 if http_resp.status_code != 200 or not broker_oid:
-                    state = "REJECTED"
+                    explicit_rejection = (
+                        400 <= http_resp.status_code < 500
+                        and http_resp.status_code not in (408, 409, 425)
+                        and not broker_oid
+                        and resp.get("status") == "error"
+                    )
+                    state = "SUBMISSION_UNKNOWN" if is_exit and not explicit_rejection else "REJECTED"
                     rej = f"HTTP {http_resp.status_code}: {str(resp)[:200]}"
 
             # Immediate post-placement exchange rejection / fill-price verification (catches DDPI/TPIN or margin rejects!)
@@ -2194,6 +2208,7 @@ class ConsensusArenaExecutionBridge:
                 by_id, _ = self._fetch_upstox_day_orders_map(force=True)
                 oinfo = by_id.get(broker_oid)
                 if oinfo:
+                    broker_order = oinfo
                     ost = str(oinfo.get("status") or "").lower()
                     if ost in ("rejected", "cancelled", "canceled") and int(float(oinfo.get("filled_quantity") or 0)) == 0:
                         state = "REJECTED"
@@ -2201,7 +2216,7 @@ class ConsensusArenaExecutionBridge:
                     elif float(oinfo.get("average_price") or 0.0) > 0.0:
                         avg_fill_px = float(oinfo["average_price"])
         except Exception as err:
-            state = "REJECTED"
+            state = "SUBMISSION_UNKNOWN" if is_exit and dispatched else "REJECTED"
             rej = str(err)[:240]
 
         with self._conn() as conn:
@@ -2224,6 +2239,7 @@ class ConsensusArenaExecutionBridge:
             "state": state,
             "broker_order_id": broker_oid,
             "avg_fill_price": avg_fill_px,
+            "broker_order": broker_order,
             "error": rej,
         }
 
@@ -3002,7 +3018,7 @@ class ConsensusArenaExecutionBridge:
 
                     exit_reason = None
                     exit_px = curr_px
-                    if pos["status"] == "EXIT_RETRY_PENDING" and ("09:15" <= hm_now <= "15:29"):
+                    if pos["status"] == "EXIT_RETRY_PENDING":
                         exit_reason = "RETRY_PENDING_BROKER_EXIT"
                     elif prod == "MIS" and sym and str(pos["entry_time"])[:10] < today_s:
                         exit_reason = "OVERDUE_SESSION_SQUAREOFF"
@@ -3027,7 +3043,7 @@ class ConsensusArenaExecutionBridge:
                         if bd_reason:
                             exit_reason = bd_reason
 
-                    if exit_reason and pos["status"] != "EXIT_RETRY_PENDING":
+                    if exit_reason:
                         cres = self._close_position_in_tx(conn, pos, exit_px, exit_reason, now_s, today_s, session_id=sid_val)
                         if cres.get("closed", True):
                             closed_cnt += 1
@@ -3462,6 +3478,152 @@ class ConsensusArenaExecutionBridge:
 
         return {"filled": total_filled, "expired": total_expired, "closed": total_closed}
 
+    def _reconcile_live_exit(
+        self,
+        conn: sqlite3.Connection,
+        pos: sqlite3.Row,
+        mark_px: float,
+        reason: str,
+        now_s: str,
+        is_emergency: bool,
+    ) -> Tuple[Optional[float], str]:
+        """Track one broker exit at a time, including an acknowledgement lost during a restart."""
+        pid = pos["position_id"]
+        shares = int(pos["shares"])
+        action = "SELL" if pos["direction"] == "BUY" else "BUY"
+        stored_details = pos["details_json"]
+        try:
+            details = json.loads(stored_details or "{}")
+        except (TypeError, ValueError):
+            details = None
+        if not isinstance(details, dict):
+            return None, "INVALID_EXIT_METADATA_REQUIRES_BROKER_RECONCILIATION"
+        exit_state = details.get("live_exit")
+        if exit_state is None and pos["status"] == "EXIT_RETRY_PENDING":
+            # The old format did not record enough evidence to safely resend an exit.
+            return None, "LEGACY_EXIT_REQUIRES_BROKER_RECONCILIATION"
+        if exit_state is None:
+            exit_state = {"reason": reason, "attempt": None, "fills": []}
+            details["live_exit"] = exit_state
+        if is_emergency:
+            exit_state["emergency"] = True
+
+        filled = sum(f["shares"] for f in exit_state["fills"])
+        value = sum(f["shares"] * f["price"] for f in exit_state["fills"])
+        remaining = shares - filled
+        attempt = exit_state["attempt"]
+
+        def save(note: str) -> bool:
+            nonlocal stored_details
+            marked_value = value + remaining * mark_px
+            pnl = marked_value - shares * float(pos["entry_price"])
+            if action == "BUY":
+                pnl = -pnl
+            new_details = json.dumps(details)
+            updated = conn.execute(
+                """
+                UPDATE consensus_v3_positions
+                SET status = 'EXIT_RETRY_PENDING', details_json = ?, exit_reason = ?,
+                    current_price = ?, unrealized_pnl_inr = ?
+                WHERE position_id = ? AND status IN ('OPEN', 'EXIT_RETRY_PENDING') AND details_json IS ?
+                """,
+                (new_details, f'{exit_state["reason"]}: {note}', mark_px, round(pnl, 2), pid, stored_details),
+            ).rowcount
+            if updated:
+                stored_details = new_details
+            return bool(updated)
+
+        if remaining <= 0:
+            return None, "INVALID_EXIT_QUANTITY_REQUIRES_BROKER_RECONCILIATION"
+
+        if attempt is None:
+            if pos["product_type"] == "MIS" and str(pos["entry_time"])[:10] < now_s[:10]:
+                note = "PRIOR_SESSION_MIS_VERIFY_BROKER_POSITION"
+                save(note)
+                return None, note
+            if not "09:15" <= now_s[11:16] <= "15:29" or datetime.fromisoformat(now_s).weekday() >= 5:
+                note = "WAITING_FOR_MARKET_SESSION"
+                save(note)
+                return None, note
+            ref = f"exit_{uuid.uuid4().hex[:14]}"
+            attempt = {
+                "ref": ref, "tag": self._sanitize_upstox_tag(ref, action),
+                "shares": remaining, "broker_id": None,
+            }
+            exit_state["attempt"] = attempt
+            if not save("AWAITING_BROKER_ACKNOWLEDGEMENT"):
+                return None, "EXIT_STATE_CHANGED"
+            # Durability before broker I/O also releases SQLite's writer lock for the intent audit.
+            conn.commit()
+            result = self._route_upstox_equity_order(
+                order_or_pos_id=ref, action=action, product_type=pos["product_type"],
+                order_type="MARKET", ticker=pos["ticker"], instrument_key=pos["instrument_key"] or "",
+                shares=remaining, price=mark_px, is_emergency=bool(exit_state.get("emergency")), is_exit=True,
+            )
+            attempt["broker_id"] = result.get("broker_order_id") or None
+            order = result.get("broker_order")
+            if not attempt["broker_id"] and result.get("state") in (
+                "REJECTED", "MISSING_LIVE_QUOTE", "MISSING_NSE_EQ_KEY",
+            ):
+                exit_state["attempt"] = None
+                note = str(result.get("error") or result["state"])[:160]
+                save(note)
+                return None, note
+        else:
+            by_id, by_tag = self._fetch_upstox_day_orders_map()
+            order = by_id.get(attempt["broker_id"]) if attempt["broker_id"] else by_tag.get(attempt["tag"])
+
+        if order:
+            if (
+                not order.get("order_id")
+                or (attempt["broker_id"] and order["order_id"] != attempt["broker_id"])
+                or (order.get("tag") and order["tag"] != attempt["tag"])
+                or (order.get("instrument_token") and order["instrument_token"] != pos["instrument_key"])
+                or (order.get("transaction_type") and order["transaction_type"] != action)
+            ):
+                note = "BROKER_ORDER_IDENTITY_UNVERIFIED"
+                save(note)
+                return None, note
+            if not attempt["broker_id"]:
+                attempt["broker_id"] = str(order["order_id"])
+
+        status = str((order or {}).get("status") or "").strip().lower()
+        terminal = status in ("complete", "rejected", "cancelled", "canceled", "expired")
+        if not terminal:
+            note = "AWAITING_BROKER_FILL" if attempt["broker_id"] else "UNCONFIRMED_SUBMISSION_CHECK_BROKER"
+            save(note)
+            return None, note
+
+        try:
+            quantity = float(order["filled_quantity"])
+            price = float(order.get("average_price") or 0.0)
+            valid = (
+                quantity.is_integer() and 0 <= quantity <= attempt["shares"]
+                and (status != "complete" or quantity == attempt["shares"])
+                and (quantity == 0 or (math.isfinite(price) and price > 0.0))
+            )
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            note = "TERMINAL_ORDER_FILL_UNVERIFIED"
+            save(note)
+            return None, note
+
+        if quantity:
+            exit_state["fills"].append({"shares": int(quantity), "price": price, "broker_id": attempt["broker_id"]})
+            remaining -= int(quantity)
+            value += quantity * price
+        exit_state["attempt"] = None
+        if remaining:
+            note = f"BROKER_{status.upper()}_{remaining}_SHARES_REMAIN"
+            if order.get("status_message"):
+                note = f'{note}: {str(order["status_message"])[:120]}'
+            save(note)
+            return None, note
+        if not save("BROKER_FILLED"):
+            return None, "EXIT_STATE_CHANGED"
+        return value / shares, exit_state["reason"]
+
     def _close_position_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -3475,50 +3637,32 @@ class ConsensusArenaExecutionBridge:
     ) -> Dict[str, Any]:
         pid = pos["position_id"]
         sid = session_id or pos["session_id"]
-        sdir = pos["direction"]
-        sh = int(pos["shares"])
-        epx = float(pos["entry_price"])
-        prod = pos["product_type"]
         clean_xpx = round_nse_eq_tick(exit_px)
 
         if pos["execution_env"] == "LIVE_UPSTOX":
-            opp = "BUY" if sdir == "SELL" else "SELL"
-            route_res = self._route_upstox_equity_order(
-                order_or_pos_id=f"{pid}_{int(time.time()) % 10000}",
-                action=opp,
-                product_type=prod,
-                order_type="MARKET",
-                ticker=pos["ticker"],
-                instrument_key=pos["instrument_key"] or "",
-                shares=sh,
-                price=clean_xpx,
-                is_emergency=is_emergency,
-                is_exit=True,
+            current = conn.execute("SELECT * FROM consensus_v3_positions WHERE position_id = ?", (pid,)).fetchone()
+            if current is None or current["status"] not in ("OPEN", "EXIT_RETRY_PENDING"):
+                return {"position_id": pid, "closed": False, "status": "NOT_OPEN"}
+            confirmed_px, reason = self._reconcile_live_exit(
+                conn, current, clean_xpx, exit_reason, now_s, is_emergency,
             )
-            if not route_res.get("routed"):
-                err_txt = str(route_res.get("error") or route_res.get("state") or "BROKER_EXIT_REJECTED")[:160]
-                unreal = ((clean_xpx - epx) if sdir == "BUY" else (epx - clean_xpx)) * sh
-                conn.execute(
-                    """
-                    UPDATE consensus_v3_positions
-                    SET status = 'EXIT_RETRY_PENDING', current_price = ?, unrealized_pnl_inr = ?,
-                        exit_reason = ?
-                    WHERE position_id = ?
-                    """,
-                    (clean_xpx, round(unreal, 2), f"EXIT_RETRY_PENDING ({exit_reason}): {err_txt}", pid),
-                )
+            if confirmed_px is None:
                 return {
                     "position_id": pid,
                     "closed": False,
                     "status": "EXIT_RETRY_PENDING",
-                    "error": err_txt,
+                    "error": reason,
                     "exit_px": clean_xpx,
                     "net_pnl_inr": 0.0,
                     "fees_inr": 0.0,
                 }
-            if route_res.get("avg_fill_price"):
-                clean_xpx = round_nse_eq_tick(float(route_res["avg_fill_price"]))
+            clean_xpx, exit_reason = confirmed_px, reason
+            pos = current
 
+        sdir = pos["direction"]
+        sh = int(pos["shares"])
+        epx = float(pos["entry_price"])
+        prod = pos["product_type"]
         gross = ((clean_xpx - epx) if sdir == "BUY" else (epx - clean_xpx)) * sh
         if prod == "MIS":
             fees = compute_nse_mis_charges(epx, clean_xpx, sh, sdir, True, True, 1.0)["total_cost_inr"]
