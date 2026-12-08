@@ -28,6 +28,7 @@ from app.analytics.common.options_accounting import (
     round_to_nse_tick,
 )
 from app.analytics.option_sniffer_v2.v2_config import (
+    HORIZON_PAPER_MODE,
     validate_v2_paper_invariants,
 )
 from app.analytics.option_sniffer_v2.v2_data_contract import (
@@ -1813,7 +1814,7 @@ class V2PaperSimulator:
                     }
                     self.open_packages[pid] = upd
                     self._all_pkgs_by_id[pid] = upd
-                    if self.run_mode == "FORWARD_PAPER" or is_opening_bar or is_eod_bar or int(pkg.get("is_unpriced_exposure") or 0) != 0:
+                    if self.run_mode in ("FORWARD_PAPER", HORIZON_PAPER_MODE) or is_opening_bar or is_eod_bar or int(pkg.get("is_unpriced_exposure") or 0) != 0:
                         self._commit_atomic_or_fault(pkg["book_id"], "MARK_OPEN", now_ms, [], [], upd, None)
                     per_package_marks.append(
                         {
@@ -1855,7 +1856,7 @@ class V2PaperSimulator:
                     self.open_packages[pid] = upd
                     self._all_pkgs_by_id[pid] = upd
                     if (
-                        self.run_mode == "FORWARD_PAPER"
+                        self.run_mode in ("FORWARD_PAPER", HORIZON_PAPER_MODE)
                         or is_opening_bar
                         or is_eod_bar
                         or int(pkg.get("is_unpriced_exposure") or 0) != 1
@@ -1909,7 +1910,7 @@ class V2PaperSimulator:
                 last_reliable_mtm=last_rel_total,
                 unpriced_open_count=unpriced_cnt,
             )
-            if self.run_mode == "FORWARD_PAPER" or self.open_packages:
+            if self.run_mode in ("FORWARD_PAPER", HORIZON_PAPER_MODE) or self.open_packages:
                 try:
                     self.store.append_equity_point(eq_pt)
                 except Exception as exc_eq:

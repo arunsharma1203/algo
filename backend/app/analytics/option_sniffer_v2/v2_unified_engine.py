@@ -49,6 +49,7 @@ from app.analytics.option_sniffer_v2.v2_book_b_engine import (
     manage_open_book_b_on_bar,
 )
 from app.analytics.option_sniffer_v2.v2_config import (
+    HORIZON_PAPER_MODE,
     IST_TZ,
     bar_open_label_from_ms,
     compute_v2_runtime_provenance,
@@ -303,6 +304,17 @@ class V2UnifiedEventEngine:
             )
         self._refresh_runtime_provenance()
         return self.lots_per_book
+
+    def _book_b_gate_vrp(self, telemetry: Dict[str, Any]) -> Tuple[Optional[float], Optional[str]]:
+        status = telemetry.get("status")
+        if self.run_mode != HORIZON_PAPER_MODE:
+            return telemetry.get("vrp_ratio"), status
+        ratio = telemetry.get("vrp_ratio_horizon_matched")
+        if status != "OK":
+            return None, status
+        if not isinstance(ratio, (float, int)) or not math.isfinite(ratio) or ratio <= 0:
+            return None, "HORIZON_VRP_UNAVAILABLE"
+        return ratio, status
 
     def _ensure_prior_history(self, session_date: str) -> Dict[str, Any]:
         if self._prior_history_date == session_date and self.prior_nifty_history:
@@ -784,7 +796,7 @@ class V2UnifiedEventEngine:
         )
         prev_sig = self._last_persisted_opp_sig.get(book_id)
         audit_book_b_entry = (
-            self.run_mode == "FORWARD_PAPER"
+            self.run_mode in ("FORWARD_PAPER", HORIZON_PAPER_MODE)
             and book_id == "V2_BOOK_B_PAID_FLOW"
             and any(g.get("name") == "VRPRatio" for g in gates)
             and not any(g.get("name") == "Window" for g in failed_gates)
@@ -1293,6 +1305,7 @@ class V2UnifiedEventEngine:
         ):
             expiries = expiries_all
             vrp_t = self.latest_vrp_telemetry or {}
+            gate_vrp, gate_vrp_status = self._book_b_gate_vrp(vrp_t)
             sig_b = evaluate_book_b_entry_signal(
                 cfg=self.cfg,
                 session_date=dt,
@@ -1320,12 +1333,12 @@ class V2UnifiedEventEngine:
                 min_er_override=self.book_b_params.get("min_er_override"),
                 min_adx_override=self.book_b_params.get("min_adx_override"),
                 min_obi_override=self.book_b_params.get("min_obi_override"),
-                vrp_ratio=vrp_t.get("vrp_ratio"),
+                vrp_ratio=gate_vrp,
                 atm_iv_pct=vrp_t.get("atm_iv_pct"),
                 har_rv_pct=vrp_t.get("har_rv_pct"),
                 enforce_vrp_gate=bool(self.enable_v2_4_dual_book and self.book_b_params.get("enforce_vrp_gate", True)),
                 max_vrp_ratio=float(self.book_b_params.get("max_vrp_ratio", 1.15)),
-                vrp_status=vrp_t.get("status"),
+                vrp_status=gate_vrp_status,
                 lot_count_override=self.lots_per_book,
             )
             sig_b_record = {

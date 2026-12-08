@@ -28,6 +28,7 @@ from app.analytics.option_sniffer_v2.v2_book_b_engine import reconcile_v1_book_b
 from app.analytics.option_sniffer_v2.v2_vrp_and_breach_model import load_prior_nifty_daily_history_readonly
 from app.analytics.option_sniffer_v2.v2_collateral_report import compute_optional_collateral_report
 from app.analytics.option_sniffer_v2.v2_config import (
+    HORIZON_PAPER_MODE,
     EXISTING_V2_SYSTEMS_INVENTORY,
     bar_open_label_from_ms,
     format_ist_iso,
@@ -198,6 +199,20 @@ class OptionSnifferV2Service:
             on_lifecycle_event_cb=self._dispatch_lifecycle_event,
         )
 
+        # Independent paper fills and risk state. This engine has no lifecycle
+        # listener or market-data subscription callbacks into the live observer.
+        horizon_sim = V2PaperSimulator(config=self.config, config_hash=self.config_hash,
+                                      store=self.store, run_mode=HORIZON_PAPER_MODE)
+        horizon_sim.recover_state_from_db()
+        self.horizon_engine = V2UnifiedEventEngine(
+            cfg=self.config, cfg_hash=self.config_hash, store=self.store,
+            simulator=horizon_sim, run_mode=HORIZON_PAPER_MODE,
+            book_b_params={**self.unified_engine.book_b_params, "variant_code": "BOOK_B_HORIZON_VRP_115"},
+            enable_v2_4_dual_book=True, paper_execution_mode=init_paper_mode,
+            lots_per_book=init_lots, persist_bars_and_checkpoints=True,
+        )
+        self.horizon_error: Optional[str] = None
+
         # Cached read-only archive report populated only by explicit CLI/control actions
         self._archive_audit_cache: Optional[Dict[str, Any]] = None
 
@@ -238,10 +253,12 @@ class OptionSnifferV2Service:
                 if norm_m in ("AUTO", "BOOK_A_ONLY", "BOOK_B_ONLY"):
                     self._in_memory_paper_mode = norm_m
                     self.unified_engine.set_paper_execution_mode(norm_m)
+                    self.horizon_engine.set_paper_execution_mode(norm_m)
             if lots_per_book is not None:
                 norm_l = max(1, min(5, int(lots_per_book)))
                 self._in_memory_lots = norm_l
                 self.unified_engine.set_lots_per_book(norm_l)
+                self.horizon_engine.set_lots_per_book(norm_l)
             return {
                 "paper_execution_mode": self.get_paper_execution_mode(),
                 "lots_per_book": self.get_lots_per_book(),
@@ -267,7 +284,9 @@ class OptionSnifferV2Service:
             self._in_memory_paper_mode = mode
             self._in_memory_lots = eff_lots
             self.unified_engine.set_paper_execution_mode(mode)
+            self.horizon_engine.set_paper_execution_mode(mode)
             self.unified_engine.set_lots_per_book(eff_lots)
+            self.horizon_engine.set_lots_per_book(eff_lots)
         return {
             "ok": True,
             "paper_execution_mode": mode,
@@ -721,7 +740,15 @@ class OptionSnifferV2Service:
         has_0915 = any(b["bar_open_ts"][11:16] == "09:15" for b in bars)
         needs_bf = (not has_0915) or (len(bars) < expected_completed) or (self.unified_engine.sequence_gap_count > 0)
         needs_basis_bf = (now_hhmm >= 930) and (self.unified_engine.open_basis_ref is None)
-        if not needs_bf and not needs_basis_bf:
+        # A newly installed paper variant can start mid-session while the
+        # baseline already has a complete checkpoint. Use the same causal bars.
+        candidate = self.horizon_engine
+        candidate_active = self.horizon_error is None and candidate.session_date in (None, session_d)
+        candidate_needs_bars = candidate_active and (
+            len(candidate.completed_bars) < expected_completed or candidate.sequence_gap_count > 0
+        )
+        candidate_needs_basis = candidate_active and now_hhmm >= 930 and candidate.open_basis_ref is None
+        if not (needs_bf or needs_basis_bf or candidate_needs_bars or candidate_needs_basis):
             return None
 
         now_epoch = time.time()
@@ -731,7 +758,7 @@ class OptionSnifferV2Service:
 
         fn = fetcher or self._default_fetch_intraday_1m_candles
         spot_raw = fn("NSE_INDEX|Nifty 50") or []
-        vix_raw = (fn("NSE_INDEX|India VIX") or []) if needs_bf else []
+        vix_raw = (fn("NSE_INDEX|India VIX") or []) if (needs_bf or candidate_needs_bars) else []
 
         def _parse_rows(rows: List[Any]) -> List[Tuple[Any, float, float, float, float]]:
             out: List[Tuple[Any, float, float, float, float]] = []
@@ -748,7 +775,7 @@ class OptionSnifferV2Service:
         if not spot_tuples:
             return None
 
-        fut_meta = self._resolve_active_nifty_futures_meta_locked() if needs_basis_bf else None
+        fut_meta = self._resolve_active_nifty_futures_meta_locked() if (needs_basis_bf or candidate_needs_basis) else None
         fut_tuples: List[Tuple[Any, float, float, float, float]] = []
         if fut_meta and fut_meta.get("instrument_key"):
             fut_tuples = _parse_rows(fn(str(fut_meta["instrument_key"])) or [])
@@ -775,6 +802,18 @@ class OptionSnifferV2Service:
                     res_basis = self.unified_engine.backfill_open_basis_from_1m_candles(
                         session_d, spot_tuples, fut_tuples, fut_meta, now_ms=now_ms
                     )
+
+        if self.horizon_error is None:
+            try:
+                if needs_bf or candidate_needs_bars:
+                    self.horizon_engine.backfill_missing_completed_bars(session_d, spot_tuples, vix_tuples, now_ms=now_ms)
+                if (needs_basis_bf or candidate_needs_basis) and fut_meta and fut_tuples:
+                    self.horizon_engine.backfill_open_basis_from_1m_candles(
+                        session_d, spot_tuples, fut_tuples, fut_meta, now_ms=now_ms
+                    )
+            except Exception as exc:
+                self.horizon_error = str(exc) or type(exc).__name__
+                logger.exception("Horizon VRP paper backfill stopped")
 
         if int(res_bf.get("sequence_gap_count", 1) or 0) == 0 and int(res_bf.get("inserted_count") or 0) > 0:
             self.feed_consumer.clear_uncertainty("MINUTE_BAR_GAP_")
@@ -1009,6 +1048,17 @@ class OptionSnifferV2Service:
         for c in missing_contracts:
             if c["instrument_key"] not in skipped:
                 self.unified_engine.opt_contracts[(c["expiry"], float(c["strike"]), c["option_type"])] = dict(c)
+                self.horizon_engine.opt_contracts[(c["expiry"], float(c["strike"]), c["option_type"])] = dict(c)
+
+    def _ingest_paper_event(self, **event: Any) -> Optional[Dict[str, Any]]:
+        primary = self.unified_engine.ingest_event(**event)
+        if self.horizon_error is None:
+            try:
+                self.horizon_engine.ingest_event(**event)
+            except Exception as exc:
+                self.horizon_error = str(exc) or type(exc).__name__
+                logger.exception("Horizon VRP paper comparison stopped")
+        return primary
 
     def process_queued_events(
         self,
@@ -1030,7 +1080,7 @@ class OptionSnifferV2Service:
                 bb = self.unified_engine.building_bar
                 if bb is not None and now_ms >= int(bb["bar_close_ms"]):
                     with self.store.writer_session():
-                        res_bar = self.unified_engine.ingest_event(
+                        res_bar = self._ingest_paper_event(
                             kind="BAR_CLOSE_CHECK",
                             symbol_or_key="CLOCK",
                             payload={"availability_ts_ms": now_ms},
@@ -1050,8 +1100,10 @@ class OptionSnifferV2Service:
                 health = self.feed_consumer.get_health_metrics()
                 self.unified_engine.overflow_drop_count = int(health.get("dropped_overflow_events") or 0)
 
+                self.horizon_engine.overflow_drop_count = self.unified_engine.overflow_drop_count
                 for k in self.subscription_registry.snapshot_status()["evicted_v2_keys"]:
                     self.simulator.mark_key_evicted(k)
+                    self.horizon_engine.sim.mark_key_evicted(k)
 
                 # Attach authoritative availability timestamps cleanly
                 prepared: List[Tuple[int, int, Dict[str, Any]]] = []
@@ -1073,7 +1125,7 @@ class OptionSnifferV2Service:
                 blocks = health.get("uncertainty_blocks", [])
                 proc_t0_ns = time.perf_counter_ns()
                 for avail_ms, _, env in prepared:
-                    res_ev = self.unified_engine.ingest_event(
+                    res_ev = self._ingest_paper_event(
                         kind=env["kind"],
                         symbol_or_key=env["symbol_or_key"],
                         payload={
@@ -1099,7 +1151,7 @@ class OptionSnifferV2Service:
                     )
                     and now_ms >= int(self.unified_engine.building_bar["bar_close_ms"])
                 ):
-                    close_res = self.unified_engine.ingest_event(
+                    close_res = self._ingest_paper_event(
                         kind="BAR_CLOSE_CHECK",
                         symbol_or_key="CLOCK",
                         payload={"availability_ts_ms": now_ms},
@@ -1615,6 +1667,10 @@ class OptionSnifferV2Service:
     ) -> Dict[str, Any]:
         """Purely read-only overview endpoint (`0` DB writes, `0` DB creation, `0` subscriptions)."""
         fwd_pkgs = self.store.load_packages("FORWARD_PAPER", self.config_hash)
+        horizon_packages = self.store.load_packages(HORIZON_PAPER_MODE, self.config_hash)
+        horizon_book_b_closed = [
+            p for p in horizon_packages if p["book_id"] == "V2_BOOK_B_PAID_FLOW" and p["state"] == "CLOSED"
+        ]
         fwd_open = [p for p in fwd_pkgs if p["state"] in OPEN_EXPOSURE_STATES]
         fwd_closed = [p for p in fwd_pkgs if p["state"] not in OPEN_EXPOSURE_STATES]
         fwd_daily = self.store.load_daily_snapshots("FORWARD_PAPER", self.config_hash)
@@ -1837,6 +1893,20 @@ class OptionSnifferV2Service:
                 ),
             },
             "superseded_v2_0_replay": load_superseded_v2_0_evidence(),
+            "horizon_vrp_paper": {
+                "run_mode": HORIZON_PAPER_MODE,
+                "error": self.horizon_error or self.horizon_engine.sim.booking_fault,
+                "last_bar": self.horizon_engine.last_finalized_bar_open_ts,
+                "closed_book_b_trades": len(horizon_book_b_closed),
+                "closed_book_b_net_pnl_inr": (
+                    round(sum(p["net_pnl_inr"] for p in horizon_book_b_closed), 2)
+                    if horizon_book_b_closed else None
+                ),
+                "last_decision": self.horizon_engine.latest_decision_by_book.get("V2_BOOK_B_PAID_FLOW"),
+                "open_packages": len(self.horizon_engine.sim.open_packages),
+                "realized_equity_inr": self.horizon_engine.sim.realized_equity_inr,
+                "strategy_spec_hash": self.horizon_engine.runtime_provenance["strategy_spec_hash"],
+            },
             "promotion_gates": promo,
             "feed_hygiene": hygiene,
             "optional_collateral_reporting": {

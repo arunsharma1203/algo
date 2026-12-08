@@ -89,6 +89,9 @@ def canonicalize_v2_config(cfg: Dict[str, Any]) -> str:
     return json.dumps(cfg, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+HORIZON_PAPER_MODE = "FORWARD_PAPER_HORIZON_VRP"
+
+
 def compute_v2_config_hash(cfg: Dict[str, Any]) -> str:
     """Returns SHA-256 hex digest of canonicalized configuration."""
     return hashlib.sha256(canonicalize_v2_config(cfg).encode("utf-8")).hexdigest()

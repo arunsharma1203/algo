@@ -28,7 +28,7 @@ import threading
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from app.data.database import get_canonical_db_path, is_testing_environment
-from app.analytics.option_sniffer_v2.v2_config import is_nse_trading_session, parse_ist_timestamp_ms
+from app.analytics.option_sniffer_v2.v2_config import HORIZON_PAPER_MODE, is_nse_trading_session, parse_ist_timestamp_ms
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 _DEFAULT_V2_DB_PATH = os.path.join(_REPO_ROOT, "backend", "data", "option_sniffer_advance_v2.db")
@@ -542,8 +542,8 @@ class V2LedgerStore:
 
     def clear_run_mode(self, run_mode: str, config_hash: Optional[str] = None) -> None:
         """Clears only non-forward replay/test rows for deterministic re-runs."""
-        if run_mode == "FORWARD_PAPER":
-            raise ValueError("Refusing to bulk-clear live FORWARD_PAPER ledger rows.")
+        if run_mode in ("FORWARD_PAPER", HORIZON_PAPER_MODE):
+            raise ValueError(f"Refusing to bulk-clear {run_mode} ledger rows.")
         with self._write_lock:
             if not os.path.exists(self.db_path):
                 return

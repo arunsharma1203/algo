@@ -267,7 +267,13 @@ class TestV2OptionSnifferIsolationAndParity(unittest.TestCase):
 
     def test_04_frontend_client_url_matches_backend_routes_and_no_fabrication(self) -> None:
         # Execute real frontend ESM module against Node & verify exact FastAPI routes + 404/partial-failure behavior
-        route_paths = {r["path"] for r in getattr(option_sniffer_v2_api.router, "routes", []) if r.get("method") == "GET"}
+        route_paths = set()
+        for route in option_sniffer_v2_api.router.routes:
+            if isinstance(route, dict):
+                if route["method"] == "GET":
+                    route_paths.add(route["path"])
+            elif "GET" in route.methods:
+                route_paths.add(route.path)
         script = """
         globalThis.window = { location: { hostname: '127.0.0.1' } };
         const mod = await import('./frontend/src/pages/optionSnifferV2/v2ApiClient.js');
