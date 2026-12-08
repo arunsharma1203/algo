@@ -153,6 +153,9 @@ def compute_v2_runtime_provenance(
         },
         "book_a_intraday_spec": dict(book_a_intraday_spec) if (enable_v2_4_dual_book and book_a_intraday_spec) else None,
     }
+    if bp.get("vrp_ratio_field"):
+        spec_payload["book_b_active_rules"]["vrp_ratio_field"] = bp["vrp_ratio_field"]
+        spec_payload["book_b_active_rules"]["basis_price_source"] = "BROKER_INDEX_SNAPSHOT_FUTURES_BOOK_MID"
     strategy_spec_hash = compute_v2_config_hash(spec_payload)
     model_weights_hash = compute_v2_weights_sha256(weights_path)
     op_env: Dict[str, Any] = {

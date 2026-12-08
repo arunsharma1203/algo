@@ -61,6 +61,7 @@ from app.analytics.option_sniffer_v2.v2_config import (
 from app.analytics.option_sniffer_v2.v2_data_contract import (
     check_cross_leg_skew,
     check_spot_futures_sync,
+    normalize_v2_basis_quote,
     extract_observed_timestamp_ms,
     resolve_strict_quote_age_ms,
     validate_nifty_futures_identity,
@@ -307,7 +308,7 @@ class V2UnifiedEventEngine:
 
     def _book_b_gate_vrp(self, telemetry: Dict[str, Any]) -> Tuple[Optional[float], Optional[str]]:
         status = telemetry.get("status")
-        if self.run_mode != HORIZON_PAPER_MODE:
+        if self.run_mode != HORIZON_PAPER_MODE and self.book_b_params.get("vrp_ratio_field") != "vrp_ratio_horizon_matched":
             return telemetry.get("vrp_ratio"), status
         ratio = telemetry.get("vrp_ratio_horizon_matched")
         if status != "OK":
@@ -851,6 +852,8 @@ class V2UnifiedEventEngine:
                     key: q.get(key) for key in (
                         "instrument_key", "source_timestamp_ms", "exchange_ltt_ms",
                         "source_ts_proven", "timestamp_ms", "local_receipt_ts_ms",
+                        "packet_timestamp_ms", "packet_current_ts_ms", "last_trade_timestamp_ms",
+                        "basis_price_kind", "source_timestamp_kind", "source_timestamp_error", "last_trade_price",
                         "availability_ts_ms", "v2_ingress_ts_ms", "v2_processed_ts_ms",
                     )
                 }
@@ -2142,6 +2145,9 @@ class V2UnifiedEventEngine:
             return finalized_result
 
         self.last_usable_event_ts_ms = max(self.last_usable_event_ts_ms, avail_ms)
+
+        if kind_u in ("INDEX", "FUTURES"):
+            payload = normalize_v2_basis_quote(payload, kind_u, avail_ms)
 
         if kind_u == "INDEX":
             if "VIX" in str(symbol_or_key).upper() or "Vix" in str(payload.get("instrument_key") or ""):

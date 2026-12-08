@@ -59,6 +59,8 @@ class UpstoxStreamService:
     frozen snapshot provenance for the full ~507-stock universe.
     """
 
+    dispatches_feed_listeners = True
+
     _instance = None
     _init_lock = threading.Lock()
 
@@ -411,13 +413,20 @@ class UpstoxStreamService:
             except Exception:
                 pass
 
+        # Preserve broker message time without changing the listener's instrument map.
+        # Per-instrument metadata belongs only to fields present in this packet.
+        listener_feeds = {
+            key: {**value, "_packet_current_ts_ms": msg.get("currentTs"),
+                  "_packet_received_ms": now_ms}
+            for key, value in feeds.items() if isinstance(value, dict)
+        }
         # Native broadcast to registered external listeners (e.g. Option Sniffer)
         if self._feed_listeners:
             with self._lock:
                 active_listeners = list(self._feed_listeners)
             for listener in active_listeners:
                 try:
-                    listener(feeds)
+                    listener(listener_feeds)
                 except Exception as l_err:
                     logger.debug(f"[UpstoxStreamService] Listener error: {l_err}")
 

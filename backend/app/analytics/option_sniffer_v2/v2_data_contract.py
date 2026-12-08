@@ -13,6 +13,7 @@ Enforces strict point-in-time & zero-fabrication invariants:
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.analytics.common.options_accounting import round_to_nse_tick
@@ -321,6 +322,39 @@ def check_cross_leg_skew(
     return True, skew_ms, "OK"
 
 
+def normalize_v2_basis_quote(payload: Dict[str, Any], kind: str, received_ms: int) -> Dict[str, Any]:
+    """Bind V2 basis prices to observed broker snapshots; legacy replay stays explicit."""
+    if "packet_current_ts_ms" not in payload:
+        return dict(payload)
+    quote = dict(payload)
+    packet_ms = _int_pos(payload.get("packet_current_ts_ms"))
+    quote.update(source_ts_proven=False, packet_timestamp_ms=packet_ms,
+                 source_timestamp_error="MISSING_BROKER_PACKET_TIMESTAMP")
+    if packet_ms <= 0:
+        return quote
+    if packet_ms > received_ms:
+        quote["source_timestamp_error"] = "FUTURE_BROKER_PACKET_TIMESTAMP"
+        return quote
+    if kind == "FUTURES":
+        quote["source_timestamp_error"] = "INVALID_OBSERVED_FUTURES_BOOK"
+        try:
+            bid = float(payload.get("observed_futures_bid") or 0)
+            ask = float(payload.get("observed_futures_ask") or 0)
+            bq = int(payload.get("observed_futures_bid_qty") or 0)
+            aq = int(payload.get("observed_futures_ask_qty") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return quote
+        if not (0 < bid <= ask and math.isfinite(bid) and math.isfinite(ask) and bq > 0 and aq > 0):
+            quote["source_timestamp_error"] = "INVALID_OBSERVED_FUTURES_BOOK"
+            return quote
+        quote.update(last_trade_price=payload.get("fut_ltp"), fut_ltp=(bid + ask) / 2,
+                     basis_price_kind="FUTURES_BOOK_MID", source_timestamp_kind="BROKER_BOOK_SNAPSHOT")
+    else:
+        quote.update(basis_price_kind="INDEX_SNAPSHOT", source_timestamp_kind="BROKER_INDEX_SNAPSHOT")
+    quote.update(source_timestamp_ms=packet_ms, source_ts_proven=True, source_timestamp_error=None)
+    return quote
+
+
 def check_spot_futures_sync(
     spot_quote: Optional[Dict[str, Any]],
     fut_quote: Optional[Dict[str, Any]],
@@ -344,11 +378,15 @@ def check_spot_futures_sync(
 
     spot_ltp = float(spot_quote.get("spot_ltp") or spot_quote.get("close") or 0.0)
     fut_ltp = float(fut_quote.get("fut_ltp") or fut_quote.get("close") or 0.0)
-    if spot_ltp <= 0.0 or fut_ltp <= 0.0:
+    if not (math.isfinite(spot_ltp) and math.isfinite(fut_ltp) and spot_ltp > 0 and fut_ltp > 0):
         return {"ok": False, "verifiable": False, "reason": "INVALID_SPOT_OR_FUT_PRICE"}
 
     if spot_quote.get("source_ts_proven") is False or fut_quote.get("source_ts_proven") is False:
-        return {"ok": False, "verifiable": False, "reason": "UNVERIFIABLE_MISSING_SOURCE_TS_OR_CONTRACT"}
+        reason = spot_quote.get("source_timestamp_error") or fut_quote.get("source_timestamp_error")
+        return {"ok": False, "verifiable": False, "reason": reason or "UNVERIFIABLE_MISSING_SOURCE_TS_OR_CONTRACT"}
+    price_kind = fut_quote.get("basis_price_kind", "LEGACY_LTP")
+    if expected_fut_contract and expected_fut_contract.get("basis_price_kind", "LEGACY_LTP") != price_kind:
+        return {"ok": False, "verifiable": False, "reason": "OPEN_BASIS_PRICE_KIND_MISMATCH"}
 
     if now_ms is not None:
         sp_avail = _int_pos(spot_quote.get("availability_ts_ms"))
@@ -361,6 +399,8 @@ def check_spot_futures_sync(
     if ts_spot <= 0 or ts_fut <= 0:
         return {"ok": False, "verifiable": False, "reason": "UNVERIFIABLE_MISSING_SOURCE_TS_OR_CONTRACT"}
 
+    if now_ms is not None and max(ts_spot, ts_fut) > int(now_ms):
+        return {"ok": False, "verifiable": False, "reason": "FUTURE_SPOT_OR_FUT_SOURCE_TIMESTAMP"}
     skew_ms = abs(ts_spot - ts_fut)
     if skew_ms > int(max_skew_ms):
         return {"ok": False, "verifiable": True, "reason": f"SPOT_FUT_SKEW_{skew_ms}MS", "skew_ms": skew_ms}
@@ -393,6 +433,7 @@ def check_spot_futures_sync(
         "fut_expiry": str(fut_quote["expiry"]).strip()[:10],
         "fut_trading_symbol": str(fut_quote.get("trading_symbol") or fut_quote["instrument_key"]).strip(),
         "basis_pts": round(fut_ltp - spot_ltp, 4),
+        "basis_price_kind": price_kind,
         "ts_spot_ms": ts_spot,
         "ts_fut_ms": ts_fut,
         "skew_ms": skew_ms,

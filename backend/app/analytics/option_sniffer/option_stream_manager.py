@@ -322,7 +322,7 @@ class OptionStreamManager:
                 stream_svc.subscribe_additional_keys = _dyn_subscribe_keys
 
             # Ensure feed dispatcher wrapper is active on live streamer loop
-            if not getattr(stream_svc, "_feed_listener_patched", False):
+            if not getattr(stream_svc, "dispatches_feed_listeners", False) and not getattr(stream_svc, "_feed_listener_patched", False):
                 orig_handle = getattr(stream_svc, "_handle_feed_message", None)
                 if orig_handle and callable(orig_handle):
                     def _patched_handle(msg):
@@ -423,6 +423,9 @@ class OptionStreamManager:
                                     "vwap": float(market_ff.get("atp") or spot_ltp),
                                     "timestamp_ms": now_ms,
                                     "exchange_ltt_ms": ltt,
+                                    "packet_current_ts_ms": feed_obj.get("_packet_current_ts_ms"),
+                                    "local_receipt_ts_ms": feed_obj.get("_packet_received_ms", now_ms),
+                                    "last_trade_timestamp_ms": ltpc.get("ltt"),
                                     "quote_timestamp": now_iso,
                                     "quote_freshness": "REAL_TIME",
                                     "quote_age_ms": 0,
@@ -467,6 +470,10 @@ class OptionStreamManager:
                                     "trading_symbol": contract_meta.get("trading_symbol"),
                                     "expiry": contract_meta.get("expiry"),
                                     "fut_ltp": fut_ltp,
+                                    "observed_futures_bid": top_f.get("bidP") or top_f.get("bid_price"),
+                                    "observed_futures_ask": top_f.get("askP") or top_f.get("ask_price"),
+                                    "observed_futures_bid_qty": top_f.get("bidQ") or top_f.get("bid_qty"),
+                                    "observed_futures_ask_qty": top_f.get("askQ") or top_f.get("ask_qty"),
                                     "fut_atp_vwap": atp if atp > 0 else fut_ltp,
                                     "fut_volume_vtt": vtt,
                                     "fut_oi": oi,
@@ -479,6 +486,9 @@ class OptionStreamManager:
                                     "ask": f_ask,
                                     "timestamp_ms": now_ms,
                                     "exchange_ltt_ms": ltt,
+                                    "packet_current_ts_ms": feed_obj.get("_packet_current_ts_ms"),
+                                    "local_receipt_ts_ms": feed_obj.get("_packet_received_ms", now_ms),
+                                    "last_trade_timestamp_ms": ltpc.get("ltt"),
                                     "quote_timestamp": now_iso,
                                     "quote_freshness": "REAL_TIME",
                                     "quote_age_ms": 0,

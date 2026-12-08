@@ -41,7 +41,7 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview, isLo
     overview?.effective_max_capital_reserved_inr ?? fwd.effective_max_capital_reserved_inr ?? 110000 * lots
   );
 
-  const vrpVal = vrp.vrp_ratio;
+  const vrpVal = 'gate_vrp_ratio' in vrp ? vrp.gate_vrp_ratio : vrp.vrp_ratio;
   const vrpBadgeClass =
     vrpVal === null || vrpVal === undefined
       ? 'text-slate-300'
@@ -95,12 +95,12 @@ export default function V2OverviewTab({ overview, liveStatus, fundsPreview, isLo
         </div>
 
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-          <div className="text-[11px] uppercase tracking-wider text-slate-400">VRP Ratio (IV / HAR-RV)</div>
+          <div className="text-[11px] uppercase tracking-wider text-slate-400">Active VRP Gate</div>
           <div className={`text-xl font-bold mt-1 ${vrpBadgeClass}`}>
-            {vrpVal !== null && vrpVal !== undefined ? fmtNum(vrpVal, 2) : vrp.status || 'Awaiting Live Bar'}
+            {vrpVal !== null && vrpVal !== undefined ? fmtNum(vrpVal, 2) : vrp.gate_vrp_status || vrp.status || 'Awaiting Live Bar'}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            IV {fmtNum(vrp.atm_iv_pct, 2, '%')} vs HAR {fmtNum(vrp.har_rv_pct, 2, '%')} (Gate &le; 1.15)
+            IV {fmtNum(vrp.atm_iv_pct, 2, '%')} • HAR {fmtNum(vrp.har_rv_pct, 2, '%')} • Expiry-matched gate &le; 1.15
             {vrp.vrp_ratio_horizon_matched !== null && vrp.vrp_ratio_horizon_matched !== undefined
               ? ` • Horizon ${fmtNum(vrp.vrp_ratio_horizon_matched, 2)} (ON ${fmtNum(vrp.overnight_vol_20d_pct, 1, '%')})`
               : ''}

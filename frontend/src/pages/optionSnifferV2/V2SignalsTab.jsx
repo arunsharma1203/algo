@@ -20,7 +20,7 @@ function DecisionEvidence({ row }) {
       <div className="space-y-1 py-2">
         {row.contract_identity?.trading_symbol && <p>{row.contract_identity.trading_symbol}</p>}
         {vrp && (
-          <p>VRP gate {formatRatio(vrp.vrp_ratio)} · Horizon adjusted {formatRatio(vrp.vrp_ratio_horizon_matched)} (advisory) · ATM expiry {vrp.atm_expiry ?? '—'}</p>
+          <p>VRP gate {formatRatio(row.gate_inputs?.vrp_ratio)} · IV/HAR {formatRatio(vrp.vrp_ratio)} · Expiry-matched {formatRatio(vrp.vrp_ratio_horizon_matched)} · ATM expiry {vrp.atm_expiry ?? '—'}</p>
         )}
         {timing && (
           <>
@@ -41,6 +41,7 @@ function DecisionEvidence({ row }) {
 export default function V2SignalsTab({ overview, opportunities }) {
   const [visibleCount, setVisibleCount] = React.useState(30);
   const vrp = overview?.vrp_telemetry || {};
+  const gateRatio = 'gate_vrp_ratio' in vrp ? vrp.gate_vrp_ratio : vrp.vrp_ratio;
   const aiml = overview?.aiml_passive_telemetry || {};
   const rows = (overview?.book_status_rows || []).filter(
     (r) => r.book_id === 'V2_BOOK_A_INTRADAY_CREDIT' || r.book_id === 'V2_BOOK_B_PAID_FLOW'
@@ -55,7 +56,7 @@ export default function V2SignalsTab({ overview, opportunities }) {
           <div>
             <h3 className="text-sm font-bold text-white">Book B Volatility Pricing</h3>
             <p className="text-xs text-slate-400">
-              The active gate requires ATM straddle IV &le; 1.15 &times; the HAR-RV forecast for Book B.
+              Book B requires expiry-matched VRP &le; 1.15, including overnight variance through expiry.
             </p>
           </div>
           <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-800 text-slate-200 border border-slate-700">
@@ -72,8 +73,8 @@ export default function V2SignalsTab({ overview, opportunities }) {
             <div className="text-slate-400 mt-1">{vrp.atm_expiry ?? 'Expiry unavailable'}</div>
           </div>
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
-            <div className="text-slate-400 text-[11px]">Horizon-Adjusted VRP (Advisory)</div>
-            <div className="font-semibold text-sky-300 mt-1">{formatRatio(vrp.vrp_ratio_horizon_matched)}</div>
+            <div className="text-slate-400 text-[11px]">IV / HAR-RV (Reference)</div>
+            <div className="font-semibold text-sky-300 mt-1">{formatRatio(vrp.vrp_ratio)}</div>
           </div>
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
             <div className="text-slate-400 text-[11px]">ATM Straddle IV</div>
@@ -88,17 +89,17 @@ export default function V2SignalsTab({ overview, opportunities }) {
             </div>
           </div>
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
-            <div className="text-slate-400 text-[11px]">VRP Ratio (IV/HAR)</div>
+            <div className="text-slate-400 text-[11px]">Expiry-Matched VRP Gate</div>
             <div
               className={`font-bold mt-1 ${
-                vrp.vrp_ratio == null
+                gateRatio == null
                   ? 'text-slate-400'
-                  : Number(vrp.vrp_ratio) <= 1.15
+                  : Number(gateRatio) <= 1.15
                   ? 'text-emerald-400'
                   : 'text-amber-400'
               }`}
             >
-              {vrp.vrp_ratio !== null && vrp.vrp_ratio !== undefined ? Number(vrp.vrp_ratio).toFixed(3) : '—'}
+              {gateRatio !== null && gateRatio !== undefined ? Number(gateRatio).toFixed(3) : '—'}
             </div>
           </div>
           <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
