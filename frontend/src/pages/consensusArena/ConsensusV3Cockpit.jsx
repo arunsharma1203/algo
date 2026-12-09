@@ -78,13 +78,28 @@ export default function ConsensusV3Cockpit() {
   const formDirtyRef = useRef(false);
 
   const [coordinator] = useState(() => createPollingCoordinator());
-  const controllersRef = useRef(new Set());
+  const sliceControllersRef = useRef({});
 
   const fetchSlice = useCallback(
     async (sliceName, url, setter) => {
+      const prior = sliceControllersRef.current[sliceName];
+      if (prior) {
+        try {
+          prior.abort();
+        } catch {
+          // ignore
+        }
+      }
       const token = coordinator.issueSliceToken(sliceName);
       const controller = new AbortController();
-      controllersRef.current.add(controller);
+      sliceControllersRef.current[sliceName] = controller;
+      const timeoutId = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
+      }, 10000);
       try {
         const res = await fetch(url, { signal: controller.signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -109,7 +124,10 @@ export default function ConsensusV3Cockpit() {
           }));
         }
       } finally {
-        controllersRef.current.delete(controller);
+        clearTimeout(timeoutId);
+        if (sliceControllersRef.current[sliceName] === controller) {
+          delete sliceControllersRef.current[sliceName];
+        }
       }
     },
     [coordinator]
@@ -156,8 +174,14 @@ export default function ConsensusV3Cockpit() {
     const timer = setInterval(refreshAllSlices, 12000);
     return () => {
       clearInterval(timer);
-      controllersRef.current.forEach((c) => c.abort());
-      controllersRef.current.clear();
+      Object.values(sliceControllersRef.current).forEach((c) => {
+        try {
+          c.abort();
+        } catch {
+          // ignore
+        }
+      });
+      sliceControllersRef.current = {};
     };
   }, [refreshAllSlices]);
 
@@ -195,7 +219,7 @@ export default function ConsensusV3Cockpit() {
       if (newMode === 'BOOK1_SWING_CNC_ONLY') {
         setMarginModeInput('CASH_1X');
       }
-      await refreshAllSlices();
+      void refreshAllSlices();
     } catch (err) {
       setArmActionMsg({ tone: 'error', text: err.message });
     } finally {
@@ -327,6 +351,14 @@ export default function ConsensusV3Cockpit() {
 
   const handleConfigureArena = async (resetFlag = false) => {
     setConfigBusy(true);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    }, 15000);
     try {
       const parsedCap = Math.max(10000, Number(capitalInput) || 10000);
       const effectiveMargin = modeInput === 'BOOK1_SWING_CNC_ONLY' ? 'CASH_1X' : marginModeInput;
@@ -334,6 +366,7 @@ export default function ConsensusV3Cockpit() {
       const res = await fetch(`${V3_BASE}/arena/configure`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           funded_capital_inr: parsedCap,
           execution_mode: modeInput,
@@ -347,6 +380,32 @@ export default function ConsensusV3Cockpit() {
       if (!res.ok) throw new Error(data.detail || 'Configuration failed');
       formDirtyRef.current = false;
       const acct = data.accounting || {};
+      if (acct.funded_capital_inr) {
+        setCapitalInput(String(Math.round(acct.funded_capital_inr)));
+      }
+      if (acct.execution_mode) {
+        setModeInput(acct.execution_mode);
+      }
+      if (acct.margin_mode) {
+        setMarginModeInput(acct.margin_mode);
+      }
+      if (typeof acct.option_sniffer_reserve_inr === 'number') {
+        setSnifferReserveInput(String(Math.round(acct.option_sniffer_reserve_inr)));
+      }
+      setStatusData((prev) => {
+        if (!prev || !prev.live_bridge) return prev;
+        return {
+          ...prev,
+          live_bridge: {
+            ...prev.live_bridge,
+            execution_mode: acct.execution_mode || prev.live_bridge.execution_mode,
+            margin_mode: acct.margin_mode || prev.live_bridge.margin_mode,
+            intraday_mis_leverage: acct.intraday_mis_leverage ?? prev.live_bridge.intraday_mis_leverage,
+            ddpi_confirmed: acct.ddpi_confirmed ?? prev.live_bridge.ddpi_confirmed,
+            accounting: { ...(prev.live_bridge.accounting || {}), ...acct },
+          },
+        };
+      });
       setArmActionMsg({
         tone: 'ok',
         text: resetFlag
@@ -357,10 +416,12 @@ export default function ConsensusV3Cockpit() {
                 : `MIS ${acct.intraday_mis_leverage || 1}x`
             } • Slots B1:${acct?.book1_slots?.max || '—'} / B2:${acct?.book2_slots?.max || '—'} • Sniffer Fence ${formatINRValue(acct.option_sniffer_reserve_inr || 0)}.`,
       });
-      await refreshAllSlices();
+      void refreshAllSlices();
     } catch (err) {
-      setArmActionMsg({ tone: 'error', text: err.message });
+      const msg = err?.name === 'AbortError' ? 'Configuration request timed out after 15s' : err.message;
+      setArmActionMsg({ tone: 'error', text: msg });
     } finally {
+      clearTimeout(timeoutId);
       setConfigBusy(false);
     }
   };
@@ -393,7 +454,7 @@ export default function ConsensusV3Cockpit() {
           md.status || 'DONE'
         } (${md.opened || 0} new / ${md.pyramided || 0} winner pyramid).`,
       });
-      await refreshAllSlices();
+      void refreshAllSlices();
     } catch (err) {
       setArmActionMsg({ tone: 'error', text: err.message || 'Top-up error' });
     } finally {

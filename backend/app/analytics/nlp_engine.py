@@ -1,6 +1,8 @@
+import io
 import json
 import logging
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -230,6 +232,22 @@ for line in sys.stdin:
 """
 
 
+def _readline_with_timeout(stream: Any, timeout_sec: float) -> Optional[str]:
+    """Read a line from a stream with a hard select timeout; returns None on timeout."""
+    if stream is None:
+        return None
+    try:
+        fd = stream.fileno()
+        if isinstance(fd, int) and fd >= 0:
+            ready, _, _ = select.select([fd], [], [], max(0.05, float(timeout_sec)))
+            if not ready:
+                return None
+    except (AttributeError, OSError, ValueError, TypeError, io.UnsupportedOperation):
+        # Mocked/in-memory streams (e.g., StringIO) without OS fileno fall back directly.
+        pass
+    return stream.readline()
+
+
 class FinBERTAnalyzer:
     """
     Fault-Isolated FinBERT Neural Sentiment Analyzer (`ProsusAI/finbert`).
@@ -237,6 +255,9 @@ class FinBERTAnalyzer:
     `libomp` / Metal runtime never collides with LightGBM/Qlib OpenMP inside the FastAPI server!
     Includes seamless defensive fallback to VADER for offline/stdlib test isolation.
     """
+
+    WORKER_STARTUP_TIMEOUT_SEC: float = 15.0
+    WORKER_INFER_TIMEOUT_SEC: float = 5.0
 
     def __init__(self, model_name: str = "ProsusAI/finbert"):
         self.model_name = model_name
@@ -246,6 +267,19 @@ class FinBERTAnalyzer:
         self._fallback_analyzer = None
         self._infer_lock = threading.RLock()
         self.lexicon = FINANCIAL_LEXICON_UPDATES.copy()
+
+    @staticmethod
+    def _terminate_worker(proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
 
     def _ensure_worker(self) -> bool:
         if self._proc is not None and self._proc.poll() is None:
@@ -257,6 +291,7 @@ class FinBERTAnalyzer:
                 return True
             if self._load_failed:
                 return False
+            proc: Optional[subprocess.Popen] = None
             try:
                 # Verify torch & transformers exist in this Python environment before spawning
                 import importlib.util
@@ -276,16 +311,21 @@ class FinBERTAnalyzer:
                     bufsize=1,
                     env=env,
                 )
-                ready_line = proc.stdout.readline().strip() if proc.stdout else ""
+                raw_ready = _readline_with_timeout(proc.stdout, self.WORKER_STARTUP_TIMEOUT_SEC)
+                if raw_ready is None:
+                    self._terminate_worker(proc)
+                    raise TimeoutError(f"FinBERT worker startup timed out after {self.WORKER_STARTUP_TIMEOUT_SEC}s")
+                ready_line = raw_ready.strip()
                 info = json.loads(ready_line) if ready_line else {}
                 if not info.get("ready"):
-                    proc.kill()
+                    self._terminate_worker(proc)
                     raise RuntimeError("FinBERT worker did not report ready")
                 self._proc = proc
                 self._model = True
                 logger.info(f"[FinBERT] Isolated neural worker initialized on {info.get('device')}.")
                 return True
             except Exception as e:
+                self._terminate_worker(proc)
                 logger.warning(f"[FinBERT] Worker initialization fallback ({e}). Using VADER.")
                 self._proc = None
                 self._model = None
@@ -304,16 +344,16 @@ class FinBERTAnalyzer:
                     assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
                     self._proc.stdin.write(json.dumps({"text": str(text or "")[:1500]}) + "\n")
                     self._proc.stdin.flush()
-                    out_line = self._proc.stdout.readline().strip()
+                    raw_out = _readline_with_timeout(self._proc.stdout, self.WORKER_INFER_TIMEOUT_SEC)
+                    if raw_out is None:
+                        raise TimeoutError(f"FinBERT inference timed out after {self.WORKER_INFER_TIMEOUT_SEC}s")
+                    out_line = raw_out.strip()
                     if out_line:
                         return json.loads(out_line)
+                    raise RuntimeError("FinBERT worker returned EOF")
                 except Exception as e:
                     logger.warning(f"[FinBERT] Worker pipe exception ({e}); falling back cleanly.")
-                    try:
-                        if self._proc is not None:
-                            self._proc.kill()
-                    except Exception:
-                        pass
+                    self._terminate_worker(self._proc)
                     self._proc = None
                     self._model = None
 

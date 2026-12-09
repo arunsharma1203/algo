@@ -46,6 +46,10 @@ class ConsensusV3Orchestrator:
         self._last_book1_snapshot: Dict[str, Any] = {}
         self._last_book1_cache_key: Optional[Tuple[str, bool, float]] = None
         self._last_sweep_ms: float = 0.0
+        self._sweep_lock = threading.RLock()
+        self._warm_state_lock = threading.Lock()
+        self._book1_finbert_vetted: bool = False
+        self._bg_warm_inflight: bool = False
 
     def _ro_conn(self) -> sqlite3.Connection:
         uri = f"file:{self.db_path}?mode=ro"
@@ -60,15 +64,39 @@ class ConsensusV3Orchestrator:
         self,
         as_of_ts: Optional[str] = None,
         reserve_arena_orders: bool = True,
+        check_live_finbert: bool = True,
+        refresh_fii_dii: bool = True,
     ) -> Dict[str, Any]:
         """
         Executes a full 6-Layer `15m` F&O-181 Sniffer + Book 1 Macro Shield refresh in `<0.5s`.
         """
+        if as_of_ts is None:
+            with self._sweep_lock:
+                return self._run_15m_sniffer_sweep_impl(
+                    as_of_ts=None,
+                    reserve_arena_orders=reserve_arena_orders,
+                    check_live_finbert=check_live_finbert,
+                    refresh_fii_dii=refresh_fii_dii,
+                )
+        return self._run_15m_sniffer_sweep_impl(
+            as_of_ts=as_of_ts,
+            reserve_arena_orders=reserve_arena_orders,
+            check_live_finbert=check_live_finbert,
+            refresh_fii_dii=refresh_fii_dii,
+        )
+
+    def _run_15m_sniffer_sweep_impl(
+        self,
+        as_of_ts: Optional[str] = None,
+        reserve_arena_orders: bool = True,
+        check_live_finbert: bool = True,
+        refresh_fii_dii: bool = True,
+    ) -> Dict[str, Any]:
         t0 = time.time()
         scan_id = f"cv3_sniff_{uuid.uuid4().hex[:8]}"
         now_iso = datetime.now().isoformat()
 
-        if as_of_ts is None:
+        if as_of_ts is None and refresh_fii_dii:
             try:
                 from app.analytics.fii_dii_service import FiiDiiService
                 FiiDiiService.ensure_fresh_daily_flow(cooldown_sec=3600.0)
@@ -113,20 +141,22 @@ class ConsensusV3Orchestrator:
                     check_live_finbert=False,
                 )
             else:
-                if self._last_book1_cache_key != b1_cache_key or not self._last_book1_summary:
+                needs_finbert_upgrade = bool(check_live_finbert and not self._book1_finbert_vetted)
+                if self._last_book1_cache_key != b1_cache_key or not self._last_book1_summary or needs_finbert_upgrade:
                     snap_b1 = BaselineEngine.build_book1_20d_snapshot(ro_conn, as_of_date=today_str)
                     self.qlib_forecaster.score_book1_snapshot(snap_b1, artifact=q_models["book1"])
                     self._last_book1_snapshot = snap_b1
                     self._last_book1_summary = ConsensusArbiter.arbitrate_book1_20d_rebalance(
                         snap_b1,
                         slot_cap_inr=b1_slot_cap,
-                        check_live_finbert=True,
+                        check_live_finbert=check_live_finbert,
                     )
                     self._last_book1_cache_key = b1_cache_key
+                    self._book1_finbert_vetted = bool(check_live_finbert)
                 b1_summary_for_run = self._last_book1_summary
 
-        # Persist evaluated signals & abstentions to audit table
-        if as_of_ts is None:
+        # Persist evaluated signals & abstentions to audit table on actual sweeps (skip cold HTTP read warm-ups)
+        if as_of_ts is None and (reserve_arena_orders or check_live_finbert):
             with self._rw_conn() as rw:
                 for rec in (arb_b2["approved_signals"] + arb_b2["abstained_signals"][:30]):
                     rw.execute(
@@ -230,6 +260,7 @@ class ConsensusV3Orchestrator:
                     datetime.now().strftime("%H:%M") >= "15:35",
                     round(float(acct["book1_slots"]["slot_cap_inr"]), 2),
                 )
+                self._book1_finbert_vetted = True
 
         exec_res = self.bridge.execute_book1_scheduled_rebalance(
             scored_snapshot=snap_b1,
@@ -290,10 +321,47 @@ class ConsensusV3Orchestrator:
             "accounting": self.bridge.get_arena_accounting(),
         }
 
+    def _warm_sweep_fast_for_read(self) -> None:
+        """
+        Non-blocking single-flight background warm-up on cold boot so HTTP read endpoints
+        (`/status`, `/signals`) return immediately (`<1s`) from live SQLite/broker state.
+        """
+        if self._last_sweep_summary:
+            return
+        with self._warm_state_lock:
+            if self._last_sweep_summary or self._bg_warm_inflight:
+                return
+            self._bg_warm_inflight = True
+
+        def _bg_cold_warm() -> None:
+            try:
+                if os.path.exists(self.db_path):
+                    self.run_15m_sniffer_sweep(
+                        reserve_arena_orders=False,
+                        check_live_finbert=False,
+                        refresh_fii_dii=False,
+                    )
+                    self.run_15m_sniffer_sweep(
+                        reserve_arena_orders=False,
+                        check_live_finbert=True,
+                        refresh_fii_dii=True,
+                    )
+            except Exception as bg_err:
+                logger.debug(f"[ConsensusV3Orchestrator] Background cold warm note: {bg_err}")
+            finally:
+                with self._warm_state_lock:
+                    self._bg_warm_inflight = False
+
+        threading.Thread(
+            target=_bg_cold_warm,
+            name="cv3_cold_warm",
+            daemon=True,
+        ).start()
+
     def get_workspace_status(self) -> Dict[str, Any]:
         if not self._last_sweep_summary:
             try:
-                self.run_15m_sniffer_sweep(reserve_arena_orders=False)
+                self._warm_sweep_fast_for_read()
             except Exception as err:
                 logger.warning(f"[ConsensusV3Orchestrator] Initial warm status note: {err}")
 
@@ -345,7 +413,10 @@ class ConsensusV3Orchestrator:
 
     def get_signals_feed(self, limit: int = 60) -> Dict[str, Any]:
         if not self._last_sweep_summary:
-            self.run_15m_sniffer_sweep(reserve_arena_orders=False)
+            try:
+                self._warm_sweep_fast_for_read()
+            except Exception as err:
+                logger.warning(f"[ConsensusV3Orchestrator] Initial warm signals note: {err}")
         b2 = self._last_sweep_summary.get("book2_intraday_sniffer", {})
         b1 = self._last_book1_summary or {}
         with self._rw_conn() as conn:

@@ -446,22 +446,22 @@ class ConsensusArenaExecutionBridge:
         p_cnt = conn.execute(
             """
             SELECT COUNT(*) FROM consensus_v3_positions
-            WHERE (session_id = ? OR execution_env = 'LIVE_UPSTOX')
+            WHERE session_id IN (?, ?)
               AND execution_env = 'LIVE_UPSTOX'
               AND status IN ('OPEN', 'EXIT_RETRY_PENDING')
             """,
-            (self.live_session_id,),
+            (self.live_session_id, self.shadow_session_id),
         ).fetchone()[0]
         if p_cnt > 0:
             return True
         o_cnt = conn.execute(
             """
             SELECT COUNT(*) FROM consensus_v3_pending_orders
-            WHERE (session_id = ? OR execution_env = 'LIVE_UPSTOX')
+            WHERE session_id IN (?, ?)
               AND execution_env = 'LIVE_UPSTOX'
               AND status = 'PENDING_RESERVED'
             """,
-            (self.live_session_id,),
+            (self.live_session_id, self.shadow_session_id),
         ).fetchone()[0]
         return o_cnt > 0
 
@@ -3010,7 +3010,7 @@ class ConsensusArenaExecutionBridge:
 
         created_orders: List[Dict[str, Any]] = []
         with self._lock:
-            target_sid = self.shadow_session_id if force_shadow_session else None
+            target_sid = self.shadow_session_id if (force_shadow_session or self.simulation_mode) else None
             acct = self.get_arena_accounting(now_dt=ts, session_override=target_sid)
             sid = acct["session_id"]
 
@@ -3620,7 +3620,11 @@ class ConsensusArenaExecutionBridge:
         total_filled, total_expired, total_closed = 0, 0, 0
         with self._lock, self._conn() as conn:
             sessions_to_run = [self.shadow_session_id]
-            if not self.simulation_mode or self._has_open_live_exposure(conn):
+            has_live_pend_any = conn.execute(
+                "SELECT 1 FROM consensus_v3_pending_orders WHERE session_id = ? AND status = 'PENDING_RESERVED' LIMIT 1",
+                (self.live_session_id,),
+            ).fetchone()
+            if not self.simulation_mode or self._has_open_live_exposure(conn) or has_live_pend_any:
                 if self.live_session_id not in sessions_to_run:
                     sessions_to_run.append(self.live_session_id)
 
