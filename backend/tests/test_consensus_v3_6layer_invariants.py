@@ -3,6 +3,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch as mock_patch
 from datetime import datetime, timedelta
 
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -637,6 +638,7 @@ class TestConsensusV3SixLayerInvariants(unittest.TestCase):
             self.assertGreater(realized, 700.0)
             self.assertEqual(realized, closed["net_pnl_inr"])
 
+    @mock_patch('app.analytics.consensus_v3.equity_ticks.equity_tick', new=lambda key: 0.05)
     def test_live_stop_recovery_from_saved_bars_and_unknown_acknowledgement(self):
         import json
         import requests

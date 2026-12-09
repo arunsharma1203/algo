@@ -1009,7 +1009,7 @@ class ConsensusArenaExecutionBridge:
                             ticker=sym,
                             instrument_key=leader.get("instrument_key", ""),
                             shares=sh,
-                            price=epx,
+                            price=epx, ledger_conn=conn,
                         )
                         if not r_res["routed"]:
                             continue
@@ -1033,6 +1033,8 @@ class ConsensusArenaExecutionBridge:
                             sh, epx, notional, notional, disaster_sl, exec_env, epx, now_s, json.dumps(leader),
                         ),
                     )
+                    if exec_env == "LIVE_UPSTOX":
+                        conn.commit()
                     b1_alloc_cash -= notional
                     empty_slots -= 1
                     held_by_sym[sym] = True
@@ -1085,7 +1087,7 @@ class ConsensusArenaExecutionBridge:
                                 ticker=sym,
                                 instrument_key=pos["instrument_key"] or "",
                                 shares=add_sh,
-                                price=cpx,
+                                price=cpx, ledger_conn=conn,
                             )
                             if not r_res["routed"]:
                                 continue
@@ -1998,6 +2000,78 @@ class ConsensusArenaExecutionBridge:
             return False, f"L1_BUY_POSTONLY_VIOLATED(best_ask={best_ask}<=limit={limit_px})"
         return True, f"L1_OK(bid={best_bid},ask={best_ask},spread={spread_bps:.1f}bps)"
 
+    def recover_book1_live_entries(self) -> Dict[str, Any]:
+        """Recover verified delivery fills, without submitting orders or changing arming.
+
+        Only cv3-tagged BUY delivery orders with no same-instrument SELL are
+        adopted. Ambiguous/partial/unmatched exposure blocks further entries.
+        """
+        probe_started = time.time()
+        by_id, _ = self._fetch_upstox_day_orders_map(force=True)
+        if self._live_orders_cache[0] < probe_started:
+            return {"ready": False, "reason": "BROKER_ORDERBOOK_UNAVAILABLE"}
+        recovered = 0
+        ready = True
+        today = datetime.now().strftime('%Y-%m-%d')
+        with self._lock, self._conn() as conn:
+            for oid, order in by_id.items():
+                tag = str(order.get('tag') or '')
+                if not tag.startswith('cv3B-') or order.get('product') not in ('D', 'CNC'):
+                    continue
+                key = order.get('instrument_token') or order.get('instrument_key')
+                status = str(order.get('status') or '').lower()
+                qty = int(float(order.get('filled_quantity') or 0))
+                if status in ('rejected','cancelled','canceled') and qty == 0:
+                    conn.execute("UPDATE consensus_v3_live_intents SET state='REJECTED' WHERE broker_order_id=?", (oid,))
+                    continue
+                if status != 'complete':
+                    ready = False
+                if qty <= 0:
+                    continue
+                if any((o.get('instrument_token') or o.get('instrument_key')) == key and str(o.get('transaction_type')).upper() == 'SELL' for o in by_id.values()):
+                    ready = False
+                    continue
+                price = float(order.get('average_price') or 0)
+                if not key or price <= 0:
+                    ready = False
+                    continue
+                intent = conn.execute('SELECT * FROM consensus_v3_live_intents WHERE broker_order_id=?', (oid,)).fetchone()
+                if intent is None:
+                    intent = next((r for r in conn.execute("SELECT * FROM consensus_v3_live_intents WHERE action='BUY'")
+                                   if self._sanitize_upstox_tag(r['order_or_pos_id'], 'BUY') == tag), None)
+                    if intent:
+                        conn.execute('UPDATE consensus_v3_live_intents SET broker_order_id=? WHERE intent_id=?', (oid,intent['intent_id']))
+                pid = intent['order_or_pos_id'] if intent else 'recovered_b1_' + oid
+                if conn.execute('SELECT 1 FROM consensus_v3_positions WHERE position_id=?', (pid,)).fetchone():
+                    conn.execute("UPDATE consensus_v3_positions SET shares=?, entry_price=?, invested_notional_inr=?, margin_used_inr=? WHERE position_id=? AND details_json LIKE '%recovered_from_broker_order_id%'", (qty,price,qty*price,qty*price,pid))
+                    if status == 'complete':
+                        conn.execute("UPDATE consensus_v3_live_intents SET state='FILLED' WHERE broker_order_id=?", (oid,))
+                    continue
+                if conn.execute("SELECT 1 FROM consensus_v3_positions WHERE instrument_key=? AND execution_env='LIVE_UPSTOX' AND status IN ('OPEN','EXIT_RETRY_PENDING')", (key,)).fetchone():
+                    ready = False
+                    continue
+                symbol = str(order.get('trading_symbol') or order.get('tradingsymbol') or '').strip()
+                if not symbol:
+                    ready = False
+                    continue
+                stamp = str(order.get('exchange_timestamp') or order.get('order_timestamp') or today + ' 09:15:00')
+                details = json.dumps({'recovered_from_broker_order_id':oid, 'entry_stop_policy':'BOOK1_14PCT_DISASTER', 'broker_tag':tag})
+                conn.execute("""INSERT INTO consensus_v3_positions
+                    (position_id,session_id,book,product_type,ticker,symbol,instrument_key,direction,shares,entry_price,invested_notional_inr,stop_loss_px,status,execution_env,current_price,entry_time,details_json,margin_used_inr)
+                    VALUES (?,?,'BOOK1_SWING_CNC_CORE','CNC',?,?,?,'BUY',?,?,?,?,'OPEN','LIVE_UPSTOX',?,?,?,?)""",
+                    (pid,self.live_session_id,symbol+'.NS',symbol,key,qty,price,qty*price,round_nse_eq_tick(price*.86),price,stamp,details,qty*price))
+                if status == 'complete':
+                    conn.execute("UPDATE consensus_v3_live_intents SET state='FILLED' WHERE broker_order_id=?", (oid,))
+                recovered += 1
+            # A durable submission not found in the broker book remains uncertain.
+            for row in conn.execute("SELECT order_or_pos_id,action,broker_order_id FROM consensus_v3_live_intents WHERE product_type='CNC' AND state IN ('SUBMITTING','SUBMISSION_UNKNOWN','SUBMITTED')"):
+                oid = row['broker_order_id']
+                tag = self._sanitize_upstox_tag(row['order_or_pos_id'], row['action'])
+                if not oid and not any(o.get('tag') == tag for o in by_id.values()):
+                    ready = False
+            conn.commit()
+        return {"ready": ready, "recovered": recovered}
+
     def _route_upstox_equity_order(
         self,
         order_or_pos_id: str,
@@ -2011,6 +2085,7 @@ class ConsensusArenaExecutionBridge:
         is_emergency: bool = False,
         is_exit: bool = False,
         l1_quote: Optional[Dict[str, Any]] = None,
+        ledger_conn: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """
         Routes an idempotent cash-equity order to Upstox:
@@ -2025,6 +2100,8 @@ class ConsensusArenaExecutionBridge:
         if self.simulation_mode and not (is_emergency or is_exit):
             return {"routed": False, "state": "PAPER_SHADOW_ONLY", "broker_order_id": None}
 
+        if ledger_conn is not None:
+            ledger_conn.commit()
         now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         intent_id = f"cv3_{action.lower()}_{order_or_pos_id}"
         if not instrument_key or not instrument_key.startswith("NSE_EQ|"):
@@ -2032,7 +2109,7 @@ class ConsensusArenaExecutionBridge:
 
         orig_order_type = str(order_type or "LIMIT").upper()
         eff_order_type = orig_order_type
-        eff_px = round_nse_eq_tick(price) if float(price or 0.0) > 0 else 0.0
+        eff_px = float(price) if float(price or 0.0) > 0 else 0.0
         if eff_order_type == "MARKET":
             live_q_px = None
             try:
@@ -2045,7 +2122,7 @@ class ConsensusArenaExecutionBridge:
                     and qm.get("source") != "unavailable"
                     and qm.get("is_realtime", True)
                 ):
-                    live_q_px = round_nse_eq_tick(float(qm["price"]))
+                    live_q_px = float(qm["price"])
             except Exception:
                 live_q_px = None
 
@@ -2092,7 +2169,7 @@ class ConsensusArenaExecutionBridge:
 
         if eff_order_type == "MARKET" and eff_px > 0.0:
             band = 0.025 if is_emergency else 0.010
-            eff_px = round_nse_eq_tick(eff_px * ((1.0 + band) if action.upper() == "BUY" else (1.0 - band)))
+            eff_px = eff_px * ((1.0 + band) if action.upper() == "BUY" else (1.0 - band))
             eff_order_type = "LIMIT"
 
         if product_type == "MIS" and orig_order_type == "LIMIT" and not is_exit and not is_emergency:
@@ -2117,6 +2194,33 @@ class ConsensusArenaExecutionBridge:
                     conn.commit()
                 return {"routed": False, "state": "BLOCKED_L1_GUARD", "broker_order_id": None, "avg_fill_price": None, "error": l1_reason}
 
+        try:
+            from app.analytics.consensus_v3.equity_ticks import equity_tick, limit_tick
+            if eff_order_type == "LIMIT":
+                eff_px = limit_tick(eff_px, equity_tick(instrument_key), action)
+        except Exception as err:
+            return {"routed": False, "state": "MISSING_INSTRUMENT_TICK", "broker_order_id": None, "error": str(err)}
+
+        if product_type == "CNC" and not is_exit and not is_emergency:
+            recovery = self.recover_book1_live_entries()
+            if not recovery.get("ready") or recovery.get("recovered"):
+                return {"routed": False, "state": "BROKER_LEDGER_RECONCILIATION_REQUIRED", "broker_order_id": None}
+
+        if not is_exit and not is_emergency:
+            from app.analytics.option_sniffer.option_live_adapter import get_option_live_adapter
+            rd = get_option_live_adapter().fetch_account_readiness(force_refresh=True) or {}
+            cash = rd.get("available_margin")
+            required = int(shares) * eff_px if product_type == "CNC" else int(shares) * eff_px
+            if not rd.get("token_valid") or not isinstance(cash, (int, float)) or cash < required:
+                return {"routed": False, "state": "INSUFFICIENT_VERIFIED_BROKER_CASH", "broker_order_id": None}
+            with self._conn() as guard:
+                existing = guard.execute(
+                    "SELECT state FROM consensus_v3_live_intents WHERE instrument_key=? AND action=? AND state IN ('SUBMITTING','SUBMISSION_UNKNOWN','SUBMITTED')",
+                    (instrument_key, action.upper()),
+                ).fetchone()
+                if existing:
+                    return {"routed": False, "state": "EXISTING_UNRESOLVED_ENTRY", "broker_order_id": None}
+
         tag = self._sanitize_upstox_tag(order_or_pos_id, action)
         payload = {
             "quantity": int(shares),
@@ -2132,6 +2236,12 @@ class ConsensusArenaExecutionBridge:
             "is_amo": False,
         }
 
+        with self._conn() as journal:
+            journal.execute(
+                "INSERT OR REPLACE INTO consensus_v3_live_intents (intent_id,order_or_pos_id,action,product_type,order_type,ticker,instrument_key,shares,price,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'SUBMITTING',?,?)",
+                (intent_id, order_or_pos_id, action.upper(), product_type, eff_order_type, ticker, instrument_key, int(shares), eff_px, now_s, now_s),
+            )
+            journal.commit()
         state = "SUBMITTED"
         broker_oid = None
         avg_fill_px = None
@@ -2162,7 +2272,7 @@ class ConsensusArenaExecutionBridge:
 
             http_resp = None
             last_exc = None
-            hosts = ("https://api-hft.upstox.com",) if is_exit else ("https://api-hft.upstox.com", "https://api.upstox.com")
+            hosts = ("https://api-hft.upstox.com",)
             for host in hosts:
                 try:
                     dispatched = True
@@ -2202,7 +2312,7 @@ class ConsensusArenaExecutionBridge:
                         and not broker_oid
                         and resp.get("status") == "error"
                     )
-                    state = "SUBMISSION_UNKNOWN" if is_exit and not explicit_rejection else "REJECTED"
+                    state = "SUBMISSION_UNKNOWN" if not explicit_rejection else "REJECTED"
                     rej = f"HTTP {http_resp.status_code}: {str(resp)[:200]}"
 
             # Immediate post-placement exchange rejection / fill-price verification (catches DDPI/TPIN or margin rejects!)
@@ -2218,7 +2328,7 @@ class ConsensusArenaExecutionBridge:
                     elif float(oinfo.get("average_price") or 0.0) > 0.0:
                         avg_fill_px = float(oinfo["average_price"])
         except Exception as err:
-            state = "SUBMISSION_UNKNOWN" if is_exit and dispatched else "REJECTED"
+            state = "SUBMISSION_UNKNOWN" if dispatched else "REJECTED"
             rej = str(err)[:240]
 
         with self._conn() as conn:
@@ -2237,7 +2347,7 @@ class ConsensusArenaExecutionBridge:
             )
             conn.commit()
         return {
-            "routed": state == "SUBMITTED",
+            "routed": state == "SUBMITTED" and (is_exit or product_type != "CNC" or int(float((broker_order or {}).get("filled_quantity") or 0)) >= int(shares)),
             "state": state,
             "broker_order_id": broker_oid,
             "avg_fill_price": avg_fill_px,
@@ -2407,7 +2517,7 @@ class ConsensusArenaExecutionBridge:
                             ticker=ticker,
                             instrument_key=sig.get("instrument_key", ""),
                             shares=shares,
-                            price=lim_px,
+                            price=lim_px, ledger_conn=conn,
                             l1_quote=q_l1,
                         )
                         if not route_res["routed"]:
@@ -2617,6 +2727,7 @@ class ConsensusArenaExecutionBridge:
                 base_slot_cap_inr = b1_total_budget / max(1, b1_max)
 
                 opened_records = []
+                entry_retry_needed = False
                 leaders_pool = list(arb_b1.get("approved_rebalance_leaders") or [])
 
                 for leader in leaders_pool:
@@ -2661,9 +2772,10 @@ class ConsensusArenaExecutionBridge:
                             ticker=sym,
                             instrument_key=leader.get("instrument_key", ""),
                             shares=sh,
-                            price=epx,
+                            price=epx, ledger_conn=conn,
                         )
                         if not r_res["routed"]:
+                            entry_retry_needed = True
                             continue
                         if r_res.get("avg_fill_price"):
                             epx = round_nse_eq_tick(float(r_res["avg_fill_price"]))
@@ -2686,6 +2798,8 @@ class ConsensusArenaExecutionBridge:
                             sh, epx, notional, notional, disaster_sl, exec_env, epx, now_s, json.dumps(leader),
                         ),
                     )
+                    if exec_env == "LIVE_UPSTOX":
+                        conn.commit()
                     free_cash -= notional
                     slots_to_open -= 1
                     held_tickers.add(sym)
@@ -2699,10 +2813,11 @@ class ConsensusArenaExecutionBridge:
                         "notional_inr": notional,
                     })
 
-                conn.execute(
-                    "UPDATE consensus_v3_arena_state SET last_book1_rebalance_date = ?, updated_at = ? WHERE session_id = ?",
-                    (today_s, now_s, sid),
-                )
+                if not entry_retry_needed:
+                    conn.execute(
+                        "UPDATE consensus_v3_arena_state SET last_book1_rebalance_date = ?, updated_at = ? WHERE session_id = ?",
+                        (today_s, now_s, sid),
+                    )
                 conn.commit()
 
         return {
@@ -2834,6 +2949,11 @@ class ConsensusArenaExecutionBridge:
         hm_now = ts.strftime("%H:%M")
         today_s = ts.strftime("%Y-%m-%d")
         allow_live_finbert = now_dt is None
+        with self._conn() as exposure_conn:
+            live_activity = exposure_conn.execute("SELECT 1 FROM consensus_v3_live_intents LIMIT 1").fetchone()
+        if live_activity and now_dt is None:
+            self.recover_book1_live_entries()
+
         slot_start_dt = ts.replace(minute=(ts.minute // 15) * 15, second=0, microsecond=0)
         slot_start_s = slot_start_dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -3565,7 +3685,7 @@ class ConsensusArenaExecutionBridge:
             attempt["broker_id"] = result.get("broker_order_id") or None
             order = result.get("broker_order")
             if not attempt["broker_id"] and result.get("state") in (
-                "REJECTED", "MISSING_LIVE_QUOTE", "MISSING_NSE_EQ_KEY",
+                "REJECTED", "MISSING_LIVE_QUOTE", "MISSING_NSE_EQ_KEY", "MISSING_INSTRUMENT_TICK",
             ):
                 exit_state["attempt"] = None
                 note = str(result.get("error") or result["state"])[:160]
