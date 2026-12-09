@@ -19,7 +19,7 @@ const ARENA_EXECUTION_MODES = [
     id: 'BOOK2_INTRADAY_MIS_SNIFFER',
     title: 'Book 2 Only • 15m F&O-181 Post-Only Limit Sniffer (MIS)',
     description:
-      'Executes only 09:30–12:30 IST post-only passive limit orders on F&O-181 PDH/PDL failed sweeps with mandatory 15:15 IST square-off. Recommended after 60 shadow sessions.',
+      'Executes only 09:30–12:30 IST post-only passive limit orders on F&O-181 PDH/PDL failed sweeps with mandatory 15:10 IST square-off. Session count and historical OOS are research evidence; live trading requires human confirmation.',
   },
 ];
 
@@ -296,11 +296,21 @@ export default function ConsensusArmInterlockModal({
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-600">Book-2 60-Session Shadow Gate:</span>
+              <span className="text-slate-600">Book-2 Shadow Sessions (Research):</span>
               <span className="font-bold text-slate-700">
                 {shadowGate.completed_sessions ?? 0} / {shadowGate.target_sessions ?? 60} sessions
               </span>
             </div>
+            {b2IncubationGate?.enforced === false && (
+              <div className="border-t border-amber-200 pt-2 text-amber-900 space-y-1">
+                <p>Book-2 session count and OOS results are advisory, not arming locks.</p>
+                <p>
+                  Book-2 historical MIS OOS: {formatINRValue(b2IncubationGate.oos_audit_net_pnl_inr)}.
+                  Book-1 performance does not establish Book-2 profitability. Human confirmation and all
+                  authentication, cash and execution risk checks still apply.
+                </p>
+              </div>
+            )}
             <div className="flex items-center justify-between">
               <span className="text-slate-600">Intraday Realized Loss Halt (-1.25%):</span>
               <span className="font-bold text-rose-700">{formatINRValue(maxDailyLoss)}</span>

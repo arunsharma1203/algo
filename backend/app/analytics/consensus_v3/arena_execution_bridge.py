@@ -355,7 +355,7 @@ class ConsensusArenaExecutionBridge:
         session_id: str = "default_v3_arena",
         persistent_conn: Optional[sqlite3.Connection] = None,
         isolate_risk_ledger: bool = False,
-        enforce_book2_incubation_gate: bool = True,
+        enforce_book2_incubation_gate: bool = False,
     ):
         self.db_path = db_path or get_db_path()
         self._persistent_conn = persistent_conn
@@ -1458,12 +1458,12 @@ class ConsensusArenaExecutionBridge:
         self,
         shadow_progress: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """
-        Structural execution lock on Book-2 Live `MIS` (`DUAL_FUNDED_CASH_ARENA` & `BOOK2_INTRADAY_MIS_SNIFFER`):
-          - Book-2 `LIVE_UPSTOX` routing stays locked behind `PAPER_INCUBATION_LOSS_SHIELD` until BOTH:
-            1) >= 60 prospective shadow sessions are completed (`gate_ready_for_live_mis == True`), AND
-            2) `empirical_audit_v3_1.json` reports positive net OOS P&L (`V3_1_PLAYBOOK_2B_SHORT.net_pnl_inr > 0`).
-          - `BOOK1_SWING_CNC_ONLY` remains independently eligible for 1.0x Cash Delivery (`CNC`).
+        """Report Book-2 research evidence independently of human trading authorization.
+
+        By explicit operator policy, session count and historical OOS P&L are
+        advisory by default. A strict incubation policy remains available to
+        isolated callers that explicitly request it. Neither policy arms trading
+        or bypasses authentication, capital, risk, or execution checks.
         """
         sg = shadow_progress if shadow_progress is not None else self.get_shadow_gate_progress()
         backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -1486,13 +1486,15 @@ class ConsensusArenaExecutionBridge:
         shadow_60d_met = bool(sg.get("gate_ready_for_live_mis"))
         if not self._enforce_book2_incubation_gate:
             eligible = True
-            gate_status = "OVERRIDE_FOR_ISOLATED_TEST"
+            gate_status = "ADVISORY_ONLY_HUMAN_ARM_REQUIRED"
         else:
             eligible = bool(shadow_60d_met and oos_positive)
             gate_status = "ACTIVE_RETAINED" if eligible else "PAPER_INCUBATION_LOSS_SHIELD"
 
         return {
             "enforced": self._enforce_book2_incubation_gate,
+            "human_arm_required": True,
+            "oos_audit_source": "book2_audit.strategies.V3_1_PLAYBOOK_2B_SHORT",
             "eligible_for_live_mis": eligible,
             "gate_status": gate_status,
             "shadow_sessions_completed": int(sg.get("completed_sessions", 0)),

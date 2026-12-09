@@ -609,7 +609,7 @@ export default function ConsensusV3Cockpit() {
                     Ledger: {liveStatus?.accounting?.active_ledger || 'PAPER_SHADOW'}
                   </span>
                   <span className="px-2 py-0.5 rounded bg-sky-50 text-sky-900 border border-sky-200 font-mono text-[10px] font-semibold">
-                    B2 Shadow Gate: {shadowGate.completed_sessions ?? 0}/{shadowGate.target_sessions ?? 60} sessions
+                    B2 Shadow Research: {shadowGate.completed_sessions ?? 0}/{shadowGate.target_sessions ?? 60} sessions
                   </span>
                   {(fiiDii?.status === 'AVAILABLE' || fiiDii?.status === 'success') && (
                     <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-900 border border-emerald-200 font-mono text-[10px] font-semibold">
