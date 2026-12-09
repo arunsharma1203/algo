@@ -123,3 +123,13 @@ class DurableEntries(unittest.TestCase):
             rows=c.execute("select ticker from consensus_v3_positions where execution_env='LIVE_UPSTOX'").fetchall()
             self.assertEqual([r[0] for r in rows],['TESTA.NS'])
             self.assertIsNone(c.execute('select last_book1_rebalance_date from consensus_v3_arena_state where session_id=?',(self.b.live_session_id,)).fetchone()[0])
+
+    def test_duplicate_broker_fills_are_aggregated_without_new_orders(self):
+        second = dict(self.order(),average_price=4100,tag='cv3B-second')
+        with self.broker({'o1':self.order(),'o2':second}):
+            self.assertTrue(self.b.recover_book1_live_entries()['ready'])
+            self.assertTrue(self.b.recover_book1_live_entries()['ready'])
+        with self.b._conn() as c:
+            rows=c.execute('select ticker,shares,entry_price from consensus_v3_positions').fetchall()
+            self.assertEqual(len(rows),1)
+            self.assertEqual(tuple(rows[0]),('MCX.NS',8,4050.0))

@@ -2031,7 +2031,16 @@ class ConsensusArenaExecutionBridge:
                 if any((o.get('instrument_token') or o.get('instrument_key')) == key and str(o.get('transaction_type')).upper() == 'SELL' for o in by_id.values()):
                     ready = False
                     continue
-                price = float(order.get('average_price') or 0)
+                fills = [o for o in by_id.values()
+                         if (o.get('instrument_token') or o.get('instrument_key')) == key
+                         and str(o.get('tag') or '').startswith('cv3B-')
+                         and o.get('product') in ('D','CNC')
+                         and str(o.get('transaction_type') or '').upper() == 'BUY'
+                         and float(o.get('filled_quantity') or 0) > 0]
+                qty = sum(int(float(o.get('filled_quantity') or 0)) for o in fills)
+                value = sum(int(float(o.get('filled_quantity') or 0)) * float(o.get('average_price') or 0) for o in fills)
+                price = value / qty if qty else 0
+
                 if not key or price <= 0:
                     ready = False
                     continue
@@ -2051,8 +2060,15 @@ class ConsensusArenaExecutionBridge:
                     if status == 'complete':
                         conn.execute("UPDATE consensus_v3_live_intents SET state='FILLED' WHERE broker_order_id=?", (oid,))
                     continue
-                if conn.execute("SELECT 1 FROM consensus_v3_positions WHERE instrument_key=? AND execution_env='LIVE_UPSTOX' AND status IN ('OPEN','EXIT_RETRY_PENDING')", (key,)).fetchone():
-                    ready = False
+                existing = conn.execute("SELECT * FROM consensus_v3_positions WHERE instrument_key=? AND execution_env='LIVE_UPSTOX' AND status IN ('OPEN','EXIT_RETRY_PENDING')", (key,)).fetchone()
+                if existing:
+                    if 'recovered_from_broker_order_id' in str(existing['details_json']):
+                        conn.execute("UPDATE consensus_v3_positions SET ticker=?,symbol=?,shares=?,entry_price=?,invested_notional_inr=?,margin_used_inr=?,stop_loss_px=? WHERE position_id=?",
+                                     (symbol+'.NS',symbol,qty,price,value,value,round_nse_eq_tick(price*.86),existing['position_id']))
+                        if status == 'complete':
+                            conn.execute("UPDATE consensus_v3_live_intents SET state='FILLED' WHERE broker_order_id=?", (oid,))
+                    else:
+                        ready = False
                     continue
                 stamp = str(order.get('exchange_timestamp') or order.get('order_timestamp') or today + ' 09:15:00')
                 details = json.dumps({'recovered_from_broker_order_id':oid, 'entry_stop_policy':'BOOK1_14PCT_DISASTER', 'broker_tag':tag})
