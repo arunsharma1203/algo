@@ -20,7 +20,7 @@ class DurableEntries(unittest.TestCase):
 
     def order(self, qty=4, status='complete'):
         return dict(tag='cv3B-test',product='D',instrument_token='NSE_EQ|MCX',status=status,
-                    filled_quantity=qty,average_price=4000,trading_symbol='MCX',transaction_type='BUY',order_timestamp='2026-12-09 09:15:00')
+                    filled_quantity=qty,average_price=4000,trading_symbol='MCX-EQ',transaction_type='BUY',order_timestamp='2026-12-09 09:15:00')
 
     def test_tick_precision_and_direction(self):
         self.assertEqual(limit_tick(2764.25,.1,'BUY'),2764.3)
@@ -35,6 +35,7 @@ class DurableEntries(unittest.TestCase):
             p=c.execute("select * from consensus_v3_positions where execution_env='LIVE_UPSTOX'").fetchall()
             self.assertEqual(len(p),1)
             self.assertEqual(p[0]['shares'],4)
+            self.assertEqual(p[0]['ticker'],'MCX.NS')
             self.assertEqual(p[0]['entry_price'],4000)
             self.assertEqual(p[0]['margin_used_inr'],16000)
         self.assertTrue(self.b.simulation_mode)

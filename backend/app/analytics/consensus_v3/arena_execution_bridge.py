@@ -2035,6 +2035,10 @@ class ConsensusArenaExecutionBridge:
                 if not key or price <= 0:
                     ready = False
                     continue
+                symbol = re.sub(r'-(EQ|BE|BZ)$', '', str(order.get('trading_symbol') or order.get('tradingsymbol') or '').strip())
+                if not symbol:
+                    ready = False
+                    continue
                 intent = conn.execute('SELECT * FROM consensus_v3_live_intents WHERE broker_order_id=?', (oid,)).fetchone()
                 if intent is None:
                     intent = next((r for r in conn.execute("SELECT * FROM consensus_v3_live_intents WHERE action='BUY'")
@@ -2043,15 +2047,11 @@ class ConsensusArenaExecutionBridge:
                         conn.execute('UPDATE consensus_v3_live_intents SET broker_order_id=? WHERE intent_id=?', (oid,intent['intent_id']))
                 pid = intent['order_or_pos_id'] if intent else 'recovered_b1_' + oid
                 if conn.execute('SELECT 1 FROM consensus_v3_positions WHERE position_id=?', (pid,)).fetchone():
-                    conn.execute("UPDATE consensus_v3_positions SET shares=?, entry_price=?, invested_notional_inr=?, margin_used_inr=? WHERE position_id=? AND details_json LIKE '%recovered_from_broker_order_id%'", (qty,price,qty*price,qty*price,pid))
+                    conn.execute("UPDATE consensus_v3_positions SET ticker=?, symbol=?, shares=?, entry_price=?, invested_notional_inr=?, margin_used_inr=? WHERE position_id=? AND details_json LIKE '%recovered_from_broker_order_id%'", (symbol+'.NS',symbol,qty,price,qty*price,qty*price,pid))
                     if status == 'complete':
                         conn.execute("UPDATE consensus_v3_live_intents SET state='FILLED' WHERE broker_order_id=?", (oid,))
                     continue
                 if conn.execute("SELECT 1 FROM consensus_v3_positions WHERE instrument_key=? AND execution_env='LIVE_UPSTOX' AND status IN ('OPEN','EXIT_RETRY_PENDING')", (key,)).fetchone():
-                    ready = False
-                    continue
-                symbol = str(order.get('trading_symbol') or order.get('tradingsymbol') or '').strip()
-                if not symbol:
                     ready = False
                     continue
                 stamp = str(order.get('exchange_timestamp') or order.get('order_timestamp') or today + ' 09:15:00')
