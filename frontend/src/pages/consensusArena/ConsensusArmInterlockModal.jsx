@@ -41,6 +41,7 @@ export default function ConsensusArmInterlockModal({
   configBusy,
   onSelectMode,
   onConfirmArm,
+  onResetDailyHalt,
   onClose,
 }) {
   const pinRef = useRef(null);
@@ -346,6 +347,21 @@ export default function ConsensusArmInterlockModal({
                   <li key={idx}>{b}</li>
                 ))}
               </ul>
+              {blockers.includes('DAILY_LOSS_CIRCUIT_BREAKER_TRIPPED') && onResetDailyHalt && (
+                <div className="pt-2 border-t border-rose-200 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-rose-900">
+                    Prior realized P&amp;L stays permanently recorded. Re-anchor a fresh -1.25% daily halt baseline from now to unlock re-arming:
+                  </span>
+                  <button
+                    type="button"
+                    disabled={armActionBusy}
+                    onClick={onResetDailyHalt}
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-[11px] font-bold disabled:opacity-50 cursor-pointer"
+                  >
+                    Acknowledge Prior Loss &amp; Reset -1.25% Halt Baseline
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

@@ -73,6 +73,8 @@ export default function ConsensusV3Cockpit() {
   const [topUpBusy, setTopUpBusy] = useState(false);
   const [configBusy, setConfigBusy] = useState(false);
   const [exitingPosId, setExitingPosId] = useState(null);
+  const [syncingHoldings, setSyncingHoldings] = useState(false);
+  const [holdingsSyncInfo, setHoldingsSyncInfo] = useState(null);
   const formDirtyRef = useRef(false);
 
   const [coordinator] = useState(() => createPollingCoordinator());
@@ -233,6 +235,47 @@ export default function ConsensusV3Cockpit() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Disarm failed');
       setArmActionMsg({ tone: 'ok', text: data.message });
+      await refreshAllSlices();
+    } catch (err) {
+      setArmActionMsg({ tone: 'error', text: err.message });
+    } finally {
+      setArmActionBusy(false);
+    }
+  };
+
+  const handleSyncHoldings = async () => {
+    setSyncingHoldings(true);
+    try {
+      const res = await fetch(`${V3_BASE}/live/sync-holdings`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Holdings sync failed');
+      setHoldingsSyncInfo(data);
+      const flatCnt = Array.isArray(data.reconciled_flat) ? data.reconciled_flat.length : 0;
+      const adjCnt = Array.isArray(data.reconciled_qty_adjusted) ? data.reconciled_qty_adjusted.length : 0;
+      const discCnt = Array.isArray(data.discrepancies) ? data.discrepancies.length : 0;
+      const upxOnlyCnt = Array.isArray(data.upstox_only_holdings) ? data.upstox_only_holdings.length : 0;
+      setArmActionMsg({
+        tone: data.status === 'SYNCED' ? 'ok' : 'error',
+        text: `Upstox Holdings Sync (${data.status}): ${data.verified_count ?? 0} verified • ${flatCnt} flat closed • ${adjCnt} qty adjusted • ${discCnt} discrepancies • ${upxOnlyCnt} Upstox-only holdings.`,
+      });
+      await refreshAllSlices();
+    } catch (err) {
+      setArmActionMsg({ tone: 'error', text: err.message || 'Holdings sync error' });
+    } finally {
+      setSyncingHoldings(false);
+    }
+  };
+
+  const handleResetDailyHalt = async () => {
+    setArmActionBusy(true);
+    try {
+      const res = await fetch(`${V3_BASE}/live/reset-daily-halt`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to reset daily loss halt baseline');
+      setArmActionMsg({
+        tone: 'ok',
+        text: data.message || 'Daily -1.25% halt baseline reset cleanly.',
+      });
       await refreshAllSlices();
     } catch (err) {
       setArmActionMsg({ tone: 'error', text: err.message });
@@ -968,7 +1011,25 @@ export default function ConsensusV3Cockpit() {
 
           {/* Open Funded Positions */}
           <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-2xs space-y-3">
-            <h2 className="text-sm font-bold text-slate-900">Open Funded Equity Positions ({openPositions.length})</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-slate-900">Open Funded Equity Positions ({openPositions.length})</h2>
+              <button
+                type="button"
+                disabled={syncingHoldings}
+                onClick={handleSyncHoldings}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white disabled:opacity-50 cursor-pointer"
+              >
+                {syncingHoldings ? 'Syncing with Upstox...' : 'Sync & Reconcile Upstox Holdings'}
+              </button>
+            </div>
+            {holdingsSyncInfo?.upstox_only_holdings?.length > 0 && (
+              <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-mono">
+                <strong className="font-sans">Broker-Only Upstox Equity Holdings (not in app open ledger):</strong>{' '}
+                {holdingsSyncInfo.upstox_only_holdings
+                  .map((h) => `${h.symbol}: ${h.net_cnc_qty} sh (Avg ${formatINRValue(h.average_price)})`)
+                  .join(' • ')}
+              </div>
+            )}
             {openPositions.length === 0 ? (
               <p className="text-xs text-slate-500">0 open Consensus V3 positions.</p>
             ) : (
@@ -1410,6 +1471,7 @@ export default function ConsensusV3Cockpit() {
         configBusy={configBusy}
         onSelectMode={handleSelectMode}
         onConfirmArm={handleConfirmArm}
+        onResetDailyHalt={handleResetDailyHalt}
         onClose={() => {
           setArmModalOpen(false);
           setArmPinInput('');

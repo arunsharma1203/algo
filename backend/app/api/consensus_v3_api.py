@@ -292,3 +292,19 @@ def sos_v3_panic_exit() -> Dict[str, Any]:
     except Exception as e:
         logger.error(f"[ConsensusV3API] /live/sos-panic-exit error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/live/reset-daily-halt")
+def reset_v3_daily_halt() -> Dict[str, Any]:
+    """Human-acknowledged baseline reset for today's -1.25% daily loss circuit breaker (`simulation_mode=True` required)."""
+    try:
+        orch = get_consensus_v3_orchestrator()
+        res = orch.bridge.reset_daily_loss_halt()
+        if res.get("status") == "ERROR":
+            raise HTTPException(status_code=400, detail=res.get("message"))
+        return res
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[ConsensusV3API] /live/reset-daily-halt error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
