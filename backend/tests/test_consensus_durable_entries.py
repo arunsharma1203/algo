@@ -265,7 +265,8 @@ class DurableEntries(unittest.TestCase):
             self.assertEqual(route_mock.call_args.kwargs['ticker'], 'GRANULES.NS')
             self.assertEqual(rb['opened'], 1)
 
-        # Close GRANULES at big loss to trip -1.25% halt, then disarm + verify configure_arena_capital & halt baseline reset
+        # Close Book-1 CNC GRANULES at big loss: must record realized_pnl_inr WITHOUT tripping intraday CB.
+        # Then close a Book-2 MIS loss <= -1.25% (-₹1,000) to trip intraday halt and verify capital/halt reset preserves PnL.
         today_s = datetime.now().strftime('%Y-%m-%d')
         now_s = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         with self.b._conn() as c:
@@ -273,6 +274,21 @@ class DurableEntries(unittest.TestCase):
             with patch.object(self.b, '_reconcile_live_exit', return_value=(720.0, 'TEST_STOP')):
                 self.b._close_position_in_tx(c, pos_g, 720.0, 'TEST_STOP', now_s, today_s, session_id=self.b.live_session_id)
             c.commit()
+        acct_b1_only = self.b.get_arena_accounting(session_override=self.b.live_session_id)
+        self.assertFalse(acct_b1_only['circuit_breaker']['is_session_halted'])
+
+        with self.b._conn() as c:
+            c.execute(
+                """INSERT INTO consensus_v3_positions
+                (position_id,session_id,book,product_type,ticker,symbol,instrument_key,direction,shares,entry_price,invested_notional_inr,stop_loss_px,status,execution_env,current_price,entry_time,details_json,margin_used_inr)
+                VALUES ('p_mis_halt',?,'BOOK2_INTRADAY_MIS_SNIFFER','MIS','RELIANCE.NS','RELIANCE','NSE_EQ|REL','SELL',50,1000.0,50000.0,1030.0,'OPEN','LIVE_UPSTOX',1000.0,?,'{}',10000.0)""",
+                (self.b.live_session_id, now_s),
+            )
+            pos_mis = c.execute("SELECT * FROM consensus_v3_positions WHERE position_id='p_mis_halt'").fetchone()
+            with patch.object(self.b, '_reconcile_live_exit', return_value=(1030.0, 'STRUCTURAL_STOP_HIT')):
+                self.b._close_position_in_tx(c, pos_mis, 1030.0, 'STRUCTURAL_STOP_HIT', now_s, today_s, session_id=self.b.live_session_id)
+            c.commit()
+
         self.b.disarm_live_trading()
         acct_before = self.b.get_arena_accounting(session_override=self.b.live_session_id)
         self.assertTrue(acct_before['circuit_breaker']['is_session_halted'])

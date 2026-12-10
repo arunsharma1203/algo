@@ -485,8 +485,15 @@ def _simulate_book1_window(
 
         dt_open = datetime.strptime(f"{next_d} 09:20:00", "%Y-%m-%d %H:%M:%S")
         dt_eod = datetime.strptime(f"{next_d} 15:35:00", "%Y-%m-%d %H:%M:%S")
+        open_quotes = {
+            op["ticker"]: {"price": float(raw_1d[op["ticker"]][next_d][0])}
+            for op in bridge.get_positions_and_reservations(limit=None)["open_positions"]
+            if op["ticker"] in raw_1d and next_d in raw_1d[op["ticker"]] and float(raw_1d[op["ticker"]][next_d][0]) > 0.0
+        }
+        if open_quotes:
+            bridge.reconcile_orders_and_positions(live_quotes=open_quotes, now_dt=dt_open, check_intracycle_breakdown=True)
         bridge.execute_book1_scheduled_rebalance(snap, arb_b1, force=False, now_dt=dt_open, live_quotes={})
-        bridge.reconcile_orders_and_positions(live_quotes={}, now_dt=dt_eod)
+        bridge.reconcile_orders_and_positions(live_quotes={}, now_dt=dt_eod, check_intracycle_breakdown=False)
         acct_eod = bridge.get_arena_accounting(now_dt=dt_eod)
         curve.append(float(acct_eod["current_equity_inr"]))
 

@@ -442,6 +442,52 @@ class ConsensusArenaExecutionBridge:
             return f"{today_s}__{sid}"
         return today_s if sid == self.shadow_session_id else f"{today_s}__LIVE"
 
+    @staticmethod
+    def _is_intraday_circuit_breaker_position(pos: Any) -> bool:
+        """Only Book-2 intraday MIS exits count toward the intraday -1.25% daily loss circuit breaker."""
+        prod = str(pos["product_type"] or "").upper().strip()
+        book = str(pos["book"] or "").upper().strip()
+        return prod == "MIS" or book == "BOOK2_INTRADAY_MIS_SNIFFER"
+
+    def _record_intraday_circuit_breaker_loss_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        sid: str,
+        today_s: str,
+        now_s: str,
+        net_pnl_inr: float,
+    ) -> None:
+        """Record Book-2 intraday realized P&L in the risk ledger and latch the daily loss halt if breached."""
+        st = conn.execute(
+            "SELECT funded_capital_inr FROM consensus_v3_arena_state WHERE session_id = ?",
+            (sid,),
+        ).fetchone()
+        if not st:
+            return
+        halt_floor = -round(float(st["funded_capital_inr"]) * DAILY_LOSS_HALT_FRACTION, 2)
+        r_key = self._risk_date_key(sid, today_s)
+        conn.execute(
+            """
+            INSERT INTO consensus_v3_risk_ledger (session_date, realized_pnl_inr, fills_today, circuit_breaker_tripped, halt_baseline_pnl_inr, updated_at)
+            VALUES (?, ?, 0, 0, 0.0, ?)
+            ON CONFLICT(session_date) DO UPDATE SET
+                realized_pnl_inr = realized_pnl_inr + excluded.realized_pnl_inr,
+                updated_at = excluded.updated_at
+            """,
+            (r_key, net_pnl_inr, now_s),
+        )
+        r_led = conn.execute(
+            "SELECT realized_pnl_inr, halt_baseline_pnl_inr FROM consensus_v3_risk_ledger WHERE session_date = ?",
+            (r_key,),
+        ).fetchone()
+        if r_led:
+            hb = float(r_led[1] or 0.0)
+            if (float(r_led[0]) - hb) <= halt_floor:
+                conn.execute(
+                    "UPDATE consensus_v3_risk_ledger SET circuit_breaker_tripped = 1, trip_reason = ? WHERE session_date = ?",
+                    (f"Daily realized loss ₹{float(r_led[0]) - hb:.0f} breached halt ₹{halt_floor:.0f}", r_key),
+                )
+
     def _has_open_live_exposure(self, conn: sqlite3.Connection) -> bool:
         p_cnt = conn.execute(
             """
@@ -1939,33 +1985,13 @@ class ConsensusArenaExecutionBridge:
             "UPDATE consensus_v3_arena_state SET realized_pnl_inr = realized_pnl_inr + ?, updated_at = ? WHERE session_id = ?",
             (net, now_s, sid),
         )
+        if self._is_intraday_circuit_breaker_position(pos):
+            self._record_intraday_circuit_breaker_loss_in_tx(conn, sid, today_s, now_s, net)
+
         st = conn.execute(
-            "SELECT funded_capital_inr, last_book1_rebalance_date FROM consensus_v3_arena_state WHERE session_id = ?",
+            "SELECT last_book1_rebalance_date FROM consensus_v3_arena_state WHERE session_id = ?",
             (sid,),
         ).fetchone()
-        halt_floor = -round(float(st["funded_capital_inr"]) * DAILY_LOSS_HALT_FRACTION, 2)
-        r_key = self._risk_date_key(sid, today_s)
-        conn.execute(
-            """
-            INSERT INTO consensus_v3_risk_ledger (session_date, realized_pnl_inr, fills_today, circuit_breaker_tripped, halt_baseline_pnl_inr, updated_at)
-            VALUES (?, ?, 0, 0, 0.0, ?)
-            ON CONFLICT(session_date) DO UPDATE SET
-                realized_pnl_inr = realized_pnl_inr + excluded.realized_pnl_inr,
-                updated_at = excluded.updated_at
-            """,
-            (r_key, net, now_s),
-        )
-        r_led = conn.execute(
-            "SELECT realized_pnl_inr, halt_baseline_pnl_inr FROM consensus_v3_risk_ledger WHERE session_date = ?",
-            (r_key,),
-        ).fetchone()
-        if r_led:
-            hb = float(r_led[1] or 0.0)
-            if (float(r_led[0]) - hb) <= halt_floor:
-                conn.execute(
-                    "UPDATE consensus_v3_risk_ledger SET circuit_breaker_tripped = 1, trip_reason = ? WHERE session_date = ?",
-                    (f"Daily realized loss ₹{float(r_led[0]) - hb:.0f} breached halt ₹{halt_floor:.0f}", r_key),
-                )
 
         # Unlock Book 1 for same-day fresh deployment once zero live Book-1 positions remain.
         if sid == self.live_session_id and pos["book"] == "BOOK1_SWING_CNC_CORE":
@@ -3218,8 +3244,7 @@ class ConsensusArenaExecutionBridge:
             sid = acct["session_id"]
             if acct["execution_mode"] == MODE_BOOK2_INTRADAY_MIS:
                 return {"status": "SKIPPED_MODE_BOOK2_ONLY", "opened": 0, "closed": 0, "retained": 0}
-            if acct["circuit_breaker"]["is_session_halted"] and not force:
-                return {"status": "SKIPPED_CIRCUIT_BREAKER", "opened": 0, "closed": 0, "retained": 0}
+            is_cb_halted = bool(acct["circuit_breaker"]["is_session_halted"]) and not force
 
             b1_max = int(acct["book1_slots"]["max"])
             shield = arb_b1.get("macro_shield") or {}
@@ -3247,6 +3272,8 @@ class ConsensusArenaExecutionBridge:
                 shield_stepdown_needed = len(open_b1) > target_slots
                 zero_live_deploy = (not self.simulation_mode and sid == self.live_session_id and len(open_b1) == 0 and target_slots > 0)
                 is_due = force or (last_reb is None) or (tdays_elapsed >= 20) or shield_stepdown_needed or zero_live_deploy
+                if is_cb_halted and not shield_stepdown_needed:
+                    return {"status": "SKIPPED_CIRCUIT_BREAKER", "opened": 0, "closed": 0, "retained": len(open_b1)}
 
             if not is_due:
                 mid_res = self.deploy_midcycle_inflow_4gate(scored_snapshot, arb_b1, now_dt=ts, live_quotes=live_quotes)
@@ -3345,8 +3372,9 @@ class ConsensusArenaExecutionBridge:
                 sebi_t0_haircut_inr = (1.0 - SEBI_SAME_DAY_CNC_SALE_CREDIT_FRACTION) * live_sold_proceeds_inr
                 free_cash = max(0.0, eq_now - used_margin - pend_cash - intraday_floor_inr - sebi_t0_haircut_inr)
 
-                # New entries strictly blocked when simulation_mode == True AND sid == live_session_id
-                can_open_entries = (not self.simulation_mode) if sid == self.live_session_id else True
+                # New entries strictly blocked when simulation_mode == True AND sid == live_session_id,
+                # or whenever the intraday circuit breaker is halted (defensive sells remain permitted).
+                can_open_entries = False if is_cb_halted else ((not self.simulation_mode) if sid == self.live_session_id else True)
                 exec_env = "PAPER_SHADOW" if self.simulation_mode else "LIVE_UPSTOX"
 
                 rem_b1_open_cnt = sum(1 for r in rem_open if r["book"] == "BOOK1_SWING_CNC_CORE")
@@ -3466,6 +3494,8 @@ class ConsensusArenaExecutionBridge:
                         "notional_inr": notional,
                     })
 
+                if is_cb_halted and target_slots > rem_b1_open_cnt:
+                    entry_retry_needed = True
                 if not entry_retry_needed:
                     conn.execute(
                         "UPDATE consensus_v3_arena_state SET last_book1_rebalance_date = ?, updated_at = ? WHERE session_id = ?",
@@ -3473,7 +3503,7 @@ class ConsensusArenaExecutionBridge:
                     )
                 conn.commit()
 
-        return {
+        out_res = {
             "status": "REBALANCED",
             "session_id": sid,
             "as_of_date": as_of_date,
@@ -3486,6 +3516,9 @@ class ConsensusArenaExecutionBridge:
             "opened_positions": opened_records,
             "closed_positions": closed_records,
         }
+        if is_cb_halted:
+            out_res["circuit_breaker_risk_reduction_only"] = True
+        return out_res
 
     def _check_book1_intracycle_breakdown(
         self,
@@ -3587,6 +3620,7 @@ class ConsensusArenaExecutionBridge:
         self,
         live_quotes: Optional[Dict[str, Dict[str, Any]]] = None,
         now_dt: Optional[datetime] = None,
+        check_intracycle_breakdown: bool = True,
     ) -> Dict[str, Any]:
         """
         Causal 1-Minute Reconciler across Paper Shadow and Live Upstox ledgers:
@@ -3699,8 +3733,8 @@ class ConsensusArenaExecutionBridge:
                         ).fetchall()
                     if bars:
                         first_b = bars[0]
-                        return ltp, first_b, float(first_b[2]), float(first_b[3])
-                    return ltp, None, None, None
+                        return ltp, first_b, float(first_b[2]), float(first_b[3]), bars
+                    return ltp, None, None, None, []
 
                 # Open position evaluation: check ALL completed bars since fill/entry slot
                 entry_bar_dt = djson.get("entry_bar_dt")
@@ -3733,7 +3767,7 @@ class ConsensusArenaExecutionBridge:
                     latest_b = bars[-1]
                     max_high = max(float(b[2]) for b in bars)
                     min_low = min(float(b[3]) for b in bars)
-                    return ltp, latest_b, max_high, min_low
+                    return ltp, latest_b, max_high, min_low, bars
 
                 if prod_type == "CNC":
                     max_1d_day = today_s if hm_now >= "15:35" else (ts - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -3745,9 +3779,9 @@ class ConsensusArenaExecutionBridge:
                         (sym, after_day, max_1d_day),
                     ).fetchone()
                     if row_1d:
-                        return ltp, row_1d, float(row_1d[2]), float(row_1d[3])
+                        return ltp, row_1d, float(row_1d[2]), float(row_1d[3]), [row_1d]
 
-                return ltp, None, None, None
+                return ltp, None, None, None, []
 
             def _resolve_forming_15m_open(sym: str) -> Optional[float]:
                 q = quotes.get(sym) or quotes.get(sym.replace(".NS", ""))
@@ -3785,7 +3819,7 @@ class ConsensusArenaExecutionBridge:
                     epx = float(pos["entry_price"])
                     sl = float(pos["stop_loss_px"])
                     prod = pos["product_type"]
-                    ltp, brow, max_high, min_low = _latest_px_and_bars(
+                    ltp, brow, max_high, min_low, bars_seq = _latest_px_and_bars(
                         sym, pos["entry_time"], prod, pos["details_json"], is_pending=False,
                     )
 
@@ -3795,6 +3829,26 @@ class ConsensusArenaExecutionBridge:
                     if curr_px is None:
                         curr_px = float(pos["current_price"])
 
+                    def _first_breach_open(is_short: bool) -> Optional[float]:
+                        for b in bars_seq:
+                            breached = (float(b[2]) >= sl) if is_short else (float(b[3]) <= sl)
+                            if breached and float(b[1] or 0.0) > 0.0:
+                                return float(b[1])
+                        if brow is not None and float(brow[1] or 0.0) > 0.0:
+                            return float(brow[1])
+                        return None
+
+                    prev_mark_px = float(pos["current_price"] or epx)
+                    corp_jump = (
+                        max(
+                            abs(curr_px - prev_mark_px),
+                            abs(float(brow[1]) - prev_mark_px)
+                            if (ltp is None and brow is not None and float(brow[1] or 0.0) > 0.0)
+                            else 0.0,
+                        )
+                        / max(1.0, prev_mark_px)
+                    )
+
                     exit_reason = None
                     exit_px = curr_px
                     if pos["status"] == "EXIT_RETRY_PENDING":
@@ -3803,13 +3857,30 @@ class ConsensusArenaExecutionBridge:
                         exit_reason = "OVERDUE_SESSION_SQUAREOFF"
                     elif prod == "MIS" and hm_now >= "15:10":
                         exit_reason = "MANDATORY_1510_MIS_SQUAREOFF"
+                    elif (
+                        pos["execution_env"] == "PAPER_SHADOW"
+                        and prod == "CNC"
+                        and pos["book"] == "BOOK1_SWING_CNC_CORE"
+                        and prev_mark_px > 0.0
+                        and corp_jump > 0.40
+                    ):
+                        exit_reason = "CORP_ACTION_GUARD_EXIT"
+                        exit_px = prev_mark_px
                     elif sdir == "SELL" and ((max_high is not None and max_high >= sl) or curr_px >= sl):
                         exit_reason = "STRUCTURAL_STOP_HIT"
-                        exit_px = max(sl, curr_px) if ltp is not None else sl
+                        if ltp is not None:
+                            exit_px = max(sl, curr_px)
+                        else:
+                            breach_open = _first_breach_open(is_short=True)
+                            exit_px = max(sl, breach_open) if breach_open is not None else sl
                     elif sdir == "BUY" and sl > 0 and ((min_low is not None and min_low <= sl) or curr_px <= sl):
                         exit_reason = "STRUCTURAL_STOP_HIT"
-                        exit_px = min(sl, curr_px) if ltp is not None else sl
-                    elif prod == "CNC" and pos["book"] == "BOOK1_SWING_CNC_CORE":
+                        if ltp is not None:
+                            exit_px = min(sl, curr_px)
+                        else:
+                            breach_open = _first_breach_open(is_short=False)
+                            exit_px = min(sl, breach_open) if breach_open is not None else sl
+                    elif check_intracycle_breakdown and prod == "CNC" and pos["book"] == "BOOK1_SWING_CNC_CORE":
                         bd_reason = self._check_book1_intracycle_breakdown(
                             conn=conn,
                             sym=sym,
@@ -4016,7 +4087,7 @@ class ConsensusArenaExecutionBridge:
 
                     # ── BRANCH B: PAPER_SHADOW STRICT POST-ONLY OHLCV/QUOTE RECONCILIATION ──
                     is_expired_time = now_s >= str(pr["expires_at"]) or (pr["product_type"] == "MIS" and hm_now >= "14:55")
-                    ltp, brow, _, _ = _latest_px_and_bars(
+                    ltp, brow, _, _, _ = _latest_px_and_bars(
                         sym, pr["created_at"], pr["product_type"], pr["details_json"], is_pending=True,
                     )
                     is_filled = False
@@ -4551,34 +4622,13 @@ class ConsensusArenaExecutionBridge:
             "UPDATE consensus_v3_arena_state SET realized_pnl_inr = realized_pnl_inr + ?, updated_at = ? WHERE session_id = ?",
             (net, now_s, sid),
         )
+        if self._is_intraday_circuit_breaker_position(pos):
+            self._record_intraday_circuit_breaker_loss_in_tx(conn, sid, today_s, now_s, net)
 
         st = conn.execute(
-            "SELECT funded_capital_inr, last_book1_rebalance_date FROM consensus_v3_arena_state WHERE session_id = ?",
+            "SELECT last_book1_rebalance_date FROM consensus_v3_arena_state WHERE session_id = ?",
             (sid,),
         ).fetchone()
-        halt_floor = -round(float(st["funded_capital_inr"]) * DAILY_LOSS_HALT_FRACTION, 2)
-        r_key = self._risk_date_key(sid, today_s)
-        conn.execute(
-            """
-            INSERT INTO consensus_v3_risk_ledger (session_date, realized_pnl_inr, fills_today, circuit_breaker_tripped, halt_baseline_pnl_inr, updated_at)
-            VALUES (?, ?, 0, 0, 0.0, ?)
-            ON CONFLICT(session_date) DO UPDATE SET
-                realized_pnl_inr = realized_pnl_inr + excluded.realized_pnl_inr,
-                updated_at = excluded.updated_at
-            """,
-            (r_key, net, now_s),
-        )
-        r_led = conn.execute(
-            "SELECT realized_pnl_inr, halt_baseline_pnl_inr FROM consensus_v3_risk_ledger WHERE session_date = ?",
-            (r_key,),
-        ).fetchone()
-        if r_led:
-            hb = float(r_led[1] or 0.0)
-            if (float(r_led[0]) - hb) <= halt_floor:
-                conn.execute(
-                    "UPDATE consensus_v3_risk_ledger SET circuit_breaker_tripped = 1, trip_reason = ? WHERE session_date = ?",
-                    (f"Daily realized loss ₹{float(r_led[0]) - hb:.0f} breached halt ₹{halt_floor:.0f}", r_key),
-                )
 
         if (
             sid == self.live_session_id
