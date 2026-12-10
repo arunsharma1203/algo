@@ -60,6 +60,7 @@ def compute_close_only_long_ratchet(
 from app.analytics.option_sniffer_v2.v2_data_contract import (
     check_cross_leg_skew,
     check_spot_futures_sync,
+    classify_v2_rejection_category,
     sweep_observed_l5_book,
     validate_nifty_option_identity,
 )
@@ -338,10 +339,10 @@ def evaluate_book_b_entry_signal(
         meta = contracts_lookup.get((target_exp or "", k_val, ot)) if target_exp else None
         q = quote_lookup.get((target_exp or "", k_val, ot)) if target_exp else None
         if not meta or not q:
-            return {"ok": False, "l5_ok": False, "cash_ok": False, "reason": "MISSING_CONTRACT_OR_QUOTE", "outlay": 0.0}
+            return {"ok": False, "l5_ok": False, "cash_ok": False, "sweep_ok": False, "reason": "MISSING_CONTRACT_OR_QUOTE", "outlay": 0.0}
         id_ok, id_rsn = validate_nifty_option_identity(meta)
         if not id_ok:
-            return {"ok": False, "l5_ok": False, "cash_ok": False, "reason": id_rsn, "outlay": 0.0}
+            return {"ok": False, "l5_ok": False, "cash_ok": False, "sweep_ok": False, "reason": id_rsn, "outlay": 0.0}
         lot_sz = int(meta["lot_size"])
         target_qty = eff_lots * lot_sz
         sw = sweep_observed_l5_book(
@@ -356,14 +357,16 @@ def evaluate_book_b_entry_signal(
             require_observed_l5=bool(hyg["require_observed_l5_book_for_entry"]),
         )
         obi = float(q.get("book_obi_l5") if q.get("book_obi_l5") is not None else -999.0)
-        l5_ok = bool(sw.get("ok") and obi >= obi_min)
-        outlay = round(float(sw["fill_price"]) * target_qty, 2) if sw.get("ok") else 0.0
-        cash_ok = bool(sw.get("ok") and 0.0 < outlay <= eff_cash_cap)
-        rsn = "OK" if (l5_ok and cash_ok) else (sw.get("reason") if not sw.get("ok") else (f"LOW_OBI:{obi:+.2f}" if not l5_ok else f"CASHCAP:{outlay:.0f}"))
+        sweep_ok = bool(sw.get("ok"))
+        l5_ok = bool(sweep_ok and obi >= obi_min)
+        outlay = round(float(sw["fill_price"]) * target_qty, 2) if sweep_ok else 0.0
+        cash_ok = bool(sweep_ok and 0.0 < outlay <= eff_cash_cap)
+        rsn = "OK" if (l5_ok and cash_ok) else (sw.get("reason") if not sweep_ok else (f"LOW_OBI:{obi:+.2f}" if not l5_ok else f"CASHCAP:{outlay:.0f}"))
         return {
             "ok": bool(l5_ok and cash_ok),
             "l5_ok": l5_ok,
             "cash_ok": cash_ok,
+            "sweep_ok": sweep_ok,
             "reason": rsn,
             "contract": meta,
             "quote": q,
@@ -394,18 +397,44 @@ def evaluate_book_b_entry_signal(
         chosen_eval = otm_eval
         used_otm = True
 
+    sweep_ok = bool(chosen_eval.get("sweep_ok"))
+    cash_gate = (
+        {
+            "name": "CashCap",
+            "passed": bool(chosen_eval.get("cash_ok")),
+            "evaluated": True,
+            "category": "CAPITAL_RISK",
+            "current": f"Rs{chosen_eval.get('outlay', 0):,.0f}",
+            "target": f"<=Rs{eff_cash_cap:,.0f}",
+        }
+        if sweep_ok
+        else {
+            "name": "CashCap",
+            "passed": True,
+            "evaluated": False,
+            "status": "UNAVAILABLE_DUE_TO_L5",
+            "category": "DATA_UNAVAILABLE",
+            "current": "UNAVAILABLE_DUE_TO_L5",
+            "target": f"<=Rs{eff_cash_cap:,.0f}",
+        }
+    )
+
     gates = [
         {"name": "Window", "passed": win_ok, "current": f"{ist_hhmm:04d}", "target": f"{win_start:04d}..{win_end:04d}"},
         {"name": "ORB30+VWAP", "passed": dir_ok, "current": f"{spot_close:.1f}", "target": f">{orb30_h:.0f} or <{orb30_l:.0f}"},
         {"name": "BasisGate", "passed": basis_ok, "current": basis_reason, "target": ">=+3 / <=-3" if use_basis_delta else "abs>=5"},
         {"name": "ADX/ER", "passed": adx_ok, "current": adx_cur, "target": f">={adx_min:.0f}/{er_min:.2f}"},
         {"name": "ObsL5Depth", "passed": bool(chosen_eval.get("l5_ok")), "current": chosen_eval.get("reason", "NA"), "target": f">={eff_lots}lot & OBI>={obi_min:.2f}"},
-        {"name": "CashCap", "passed": bool(chosen_eval.get("cash_ok")), "current": f"Rs{chosen_eval.get('outlay', 0):,.0f}", "target": f"<=Rs{eff_cash_cap:,.0f}"},
+        cash_gate,
     ]
     if enforce_vrp_gate:
         vrp_ok = vrp_ratio is not None and float(vrp_ratio) <= float(max_vrp_ratio)
         vrp_cur = f"{float(vrp_ratio):.2f}" if vrp_ratio is not None else str(vrp_status or "NA")
         gates.append({"name": "VRPRatio", "passed": vrp_ok, "current": vrp_cur, "target": f"<={float(max_vrp_ratio):.2f}"})
+
+    for g in gates:
+        g.setdefault("evaluated", True)
+        g.setdefault("category", classify_v2_rejection_category(str(g.get("name") or ""), str(g.get("current") or "")))
 
     all_passed = all(g["passed"] for g in gates)
     reject_reason = None if all_passed else next((f"{g['name']}:{g['current']}" for g in gates if not g["passed"]), "BLOCKED")

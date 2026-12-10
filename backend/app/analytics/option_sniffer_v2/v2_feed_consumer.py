@@ -20,6 +20,8 @@ import threading
 import time
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
 
+from app.analytics.option_sniffer_v2.v2_data_contract import _int_pos as _safe_int_pos
+
 logger = logging.getLogger(__name__)
 
 
@@ -339,6 +341,8 @@ class V2BoundedFeedConsumer:
         self._processing_samples_ms: Deque[float] = deque(maxlen=2000)
         self._spot_fut_skew_samples_ms: Deque[float] = deque(maxlen=2000)
         self._cross_leg_skew_samples_ms: Deque[float] = deque(maxlen=2000)
+        self._upstream_receipt_lag_samples_ms: Deque[float] = deque(maxlen=500)
+        self._upstream_receipt_lag_max_ms: float = 0.0
 
     def set_priority_keys(self, keys: Iterable[str]) -> None:
         """Registers active V2 position legs for priority queue protection against watchlist bursts."""
@@ -406,11 +410,11 @@ class V2BoundedFeedConsumer:
                 if not isinstance(payload, dict):
                     continue
                 ikey = str(payload.get("instrument_key") or key_or_sym or "").strip()
-                ex_ts = int(
-                    payload.get("exchange_ltt_ms")
-                    or payload.get("l1_book_timestamp_ms")
-                    or payload.get("timestamp_ms")
-                    or payload.get("availability_ts_ms")
+                ex_ts = (
+                    _safe_int_pos(payload.get("exchange_ltt_ms"))
+                    or _safe_int_pos(payload.get("l1_book_timestamp_ms"))
+                    or _safe_int_pos(payload.get("timestamp_ms"))
+                    or _safe_int_pos(payload.get("availability_ts_ms"))
                     or now_ms
                 )
                 dedup_k = build_event_dedup_key(str(kind), ikey, ex_ts, payload)
@@ -435,6 +439,18 @@ class V2BoundedFeedConsumer:
                 if ex_ts > 0:
                     self._source_age_samples_ms.append(float(max(0, now_ms - ex_ts)))
 
+                pkt_ts = (
+                    _safe_int_pos(payload.get("packet_current_ts_ms"))
+                    or _safe_int_pos(payload.get("packet_timestamp_ms"))
+                    or _safe_int_pos(payload.get("source_timestamp_ms"))
+                )
+                if pkt_ts > 0:
+                    rcpt_ms = _safe_int_pos(payload.get("local_receipt_ts_ms")) or now_ms
+                    up_lag = float(max(0, rcpt_ms - pkt_ts))
+                    self._upstream_receipt_lag_samples_ms.append(up_lag)
+                    if up_lag > self._upstream_receipt_lag_max_ms:
+                        self._upstream_receipt_lag_max_ms = up_lag
+
                 is_prio = self._is_priority_event_locked(str(kind), ikey, payload)
                 target_q = self._priority_queue if is_prio else self._normal_queue
                 cap = self.priority_maxlen if is_prio else self.maxlen
@@ -448,7 +464,7 @@ class V2BoundedFeedConsumer:
                         self._dropped_normal_overflow_count += 1
                         self._uncertainty_reasons.add("UNCERTAINTY_QUEUE_OVERFLOW")
 
-                avail_ms = int(payload.get("availability_ts_ms") or now_ms)
+                avail_ms = _safe_int_pos(payload.get("availability_ts_ms")) or now_ms
                 target_q.append(
                     {
                         "dedup_key": dedup_k,
@@ -562,6 +578,8 @@ class V2BoundedFeedConsumer:
             pr50, pr95, pr99 = self._percentiles(self._processing_samples_ms)
             sf50, _, sf99 = self._percentiles(self._spot_fut_skew_samples_ms)
             cl50, _, cl99 = self._percentiles(self._cross_leg_skew_samples_ms)
+            up50, up95, up99 = self._percentiles(self._upstream_receipt_lag_samples_ms)
+            up_max = round(max(self._upstream_receipt_lag_samples_ms), 4) if self._upstream_receipt_lag_samples_ms else 0.0
             cur_depth = len(self._priority_queue) + len(self._normal_queue)
             return {
                 "queue_capacity": self.maxlen,
@@ -594,6 +612,12 @@ class V2BoundedFeedConsumer:
                 "spot_fut_skew_p99_ms": sf99,
                 "cross_leg_skew_p50_ms": cl50,
                 "cross_leg_skew_p99_ms": cl99,
+                "upstream_receipt_lag_p50_ms": up50,
+                "upstream_receipt_lag_p95_ms": up95,
+                "upstream_receipt_lag_p99_ms": up99,
+                "upstream_receipt_lag_max_ms": up_max,
+                "upstream_receipt_lag_session_max_ms": round(self._upstream_receipt_lag_max_ms, 4),
+                "upstream_receipt_lag_samples_count": len(self._upstream_receipt_lag_samples_ms),
                 "reconnect_count": self._reconnect_count,
                 "last_reconnect_reason": self._last_reconnect_reason,
                 "last_reconnect_ts_ms": self._last_reconnect_ts_ms,

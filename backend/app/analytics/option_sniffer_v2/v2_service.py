@@ -46,6 +46,8 @@ from app.analytics.option_sniffer_v2.v2_counterfactual_v1 import (
 from app.analytics.option_sniffer_v2.v2_data_contract import (
     UPSTOX_ENTITLEMENT_FIELD_INVENTORY,
     check_spot_futures_sync,
+    classify_v2_primary_reason,
+    classify_v2_rejection_category,
     resolve_strict_quote_age_ms,
 )
 from app.analytics.option_sniffer_v2.v2_feed_consumer import (
@@ -1342,12 +1344,36 @@ class OptionSnifferV2Service:
             if (sq and fq)
             else {"ok": False, "verifiable": False, "reason": "NO_LIVE_SPOT_OR_FUT_OBSERVED"}
         )
+        fc_metrics = self.feed_consumer.get_health_metrics()
+        upstream_lag_threshold_ms = 2000.0
+        up_p95 = float(fc_metrics.get("upstream_receipt_lag_p95_ms") or 0.0)
+        max_fresh_ms = int(self.config["quote_hygiene"]["max_entry_quote_age_ms"])
+        upstream_lag_degraded = bool(
+            (fc_metrics.get("upstream_receipt_lag_samples_count", 0) > 0 and up_p95 > upstream_lag_threshold_ms)
+            or (spot_age is not None and spot_age > max_fresh_ms)
+            or (fut_age is not None and fut_age > max_fresh_ms)
+        )
         return {
-            "feed_consumer": self.feed_consumer.get_health_metrics(),
+            "feed_consumer": fc_metrics,
             "subscription_registry": self.subscription_registry.snapshot_status(),
             "spot_age_ms": spot_age,
             "futures_age_ms": fut_age,
             "spot_fut_sync": sync_res,
+            "latency_split": {
+                "upstream_receipt_lag_p50_ms": fc_metrics.get("upstream_receipt_lag_p50_ms", 0.0),
+                "upstream_receipt_lag_p95_ms": up_p95,
+                "upstream_receipt_lag_p99_ms": fc_metrics.get("upstream_receipt_lag_p99_ms", 0.0),
+                "upstream_receipt_lag_max_ms": fc_metrics.get("upstream_receipt_lag_max_ms", 0.0),
+                "upstream_receipt_lag_samples_count": fc_metrics.get("upstream_receipt_lag_samples_count", 0),
+                "worker_processing_lag_p50_ms": fc_metrics.get("processing_lag_p50_ms", 0.0),
+                "worker_processing_lag_p95_ms": fc_metrics.get("processing_lag_p95_ms", 0.0),
+                "worker_queue_lag_p95_ms": fc_metrics.get("queue_lag_p95_ms", 0.0),
+                "spot_age_ms": spot_age,
+                "futures_age_ms": fut_age,
+                "reconnect_count": fc_metrics.get("reconnect_count", 0),
+                "upstream_lag_alert_threshold_ms": int(upstream_lag_threshold_ms),
+                "upstream_lag_degraded": upstream_lag_degraded,
+            },
             "open_basis_reference": self.unified_engine.open_basis_ref,
             "open_basis_samples_count": int(
                 (self.unified_engine.open_basis_ref or {}).get("sample_count")
@@ -1443,6 +1469,19 @@ class OptionSnifferV2Service:
                         f"Last usable event was {round(freshness_ms / 1000.0, 1)}s ago ({last_evt_ist}); market data stale or closed."
                         if freshness_ms is not None
                         else "No usable NIFTY market events received yet in current listener session."
+                    ),
+                }
+            )
+        lsplit = hygiene.get("latency_split") or {}
+        if receiving_usable and lsplit.get("upstream_lag_degraded"):
+            alerts.append(
+                {
+                    "severity": "warning",
+                    "code": "UPSTREAM_FEED_LAG_DETECTED",
+                    "message": (
+                        f"Upstream feed lag degraded (src->receipt p95={float(lsplit.get('upstream_receipt_lag_p95_ms') or 0.0):.0f}ms, "
+                        f"spot_age={lsplit.get('spot_age_ms')}ms, fut_age={lsplit.get('futures_age_ms')}ms; "
+                        f"local worker p95={float(lsplit.get('worker_processing_lag_p95_ms') or 0.0):.1f}ms)."
                     ),
                 }
             )
@@ -2173,11 +2212,24 @@ class OptionSnifferV2Service:
         by_reason: Dict[str, int] = {}
         by_avail: Dict[str, int] = {}
         by_session: Dict[str, Dict[str, int]] = {}
+        by_category: Dict[str, int] = {}
+        by_failed_gate_category: Dict[str, int] = {}
         for r in rows:
             st = str(r.get("decision_status") or "UNKNOWN")
             by_status[st] = by_status.get(st, 0) + 1
             rsn = str(r.get("primary_reject_reason") or st)
             by_reason[rsn] = by_reason.get(rsn, 0) + 1
+            cat = classify_v2_primary_reason(r.get("primary_reject_reason"), st)
+            r["primary_reject_category"] = cat
+            by_category[cat] = by_category.get(cat, 0) + 1
+            for fg in (r.get("failed_gates") or r.get("gates") or []):
+                if not isinstance(fg, dict) or fg.get("passed", True):
+                    continue
+                gcat = str(
+                    fg.get("category")
+                    or classify_v2_rejection_category(str(fg.get("name") or ""), str(fg.get("current") or ""))
+                )
+                by_failed_gate_category[gcat] = by_failed_gate_category.get(gcat, 0) + 1
             av = str(r.get("execution_availability") or "UNKNOWN")
             by_avail[av] = by_avail.get(av, 0) + 1
             dt_s = str(r.get("session_date") or "")
@@ -2193,6 +2245,8 @@ class OptionSnifferV2Service:
             "count": len(rows),
             "summary_by_status": by_status,
             "summary_by_primary_reason": by_reason,
+            "summary_by_rejection_category": by_category,
+            "summary_by_failed_gate_category": by_failed_gate_category,
             "summary_by_execution_availability": by_avail,
             "summary_by_session": by_session,
             "rows": rows,

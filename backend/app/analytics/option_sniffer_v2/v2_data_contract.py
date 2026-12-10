@@ -205,7 +205,7 @@ def _int_pos(val: Any) -> int:
     try:
         iv = int(val)
         return iv if iv > 0 else 0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -724,3 +724,73 @@ def sweep_observed_l5_book(
             else "OBSERVED_L1_ONLY_TOP_OF_BOOK"
         ),
     }
+
+
+_DATA_UNAVAILABLE_TOKENS: Tuple[str, ...] = (
+    "STALE",
+    "MISSING",
+    "SKEW",
+    "UNVERIFIABLE",
+    "UNKNOWN_",
+    "NO_LIVE",
+    "NO_QUOTE",
+    "NO_T1_EXPIRY",
+    "UNAVAILABLE",
+    "ORB30_OR_VWAP_INCOMPLETE",
+    "WARMUP",
+    "INVALID_SPOT_OR_FUT",
+    "INVALID_OPTION_CONTRACT",
+    "EMPTY_DEPTH",
+    "ZERO_L5_DEPTH",
+    "ZERO_OR_CROSSED_QUOTE",
+    "NON_OBSERVED",
+    "SYNTHETIC",
+    "FUTURE_SPOT",
+    "FUTURE_DEPTH",
+    "OPEN_BASIS_PRICE_KIND_MISMATCH",
+    "CONTRACT_ROLLED",
+    "LOT_SIZE_MISMATCH",
+    "FOREIGN_INSTRUMENT",
+    "FEED_IDLE",
+)
+
+
+def classify_v2_rejection_category(gate_name: str, detail: Optional[str] = None) -> str:
+    """
+    Classify any V2 gate or rejection reason into one of three canonical buckets:
+      - `DATA_UNAVAILABLE`: feed staleness, missing quotes/contracts, cross-feed skew, incomplete warmup.
+      - `CAPITAL_RISK`: genuine premium outlay (`CashCap`) or structural spread risk (`StructRisk`) budget breach.
+      - `STRATEGY_FILTER`: genuine strategy rule disagreement (window, ORB30, dBasis sign, ADX/ER, OBI, VRP, CalDTE).
+    """
+    g = str(gate_name or "").strip()
+    d = str(detail or "").strip()
+    du = d.upper()
+    gu = g.upper()
+
+    if any(tok in du for tok in _DATA_UNAVAILABLE_TOKENS):
+        return "DATA_UNAVAILABLE"
+
+    if gu == "FRICALDTE" and du in ("NONE", ""):
+        return "DATA_UNAVAILABLE"
+
+    if gu in ("CASHCAP", "STRUCTRISK") or du.startswith(("CASHCAP:", "STRUCTRISK:", "INSUFFICIENT_CAPITAL")):
+        if du in ("RS0", "RS0.00", "0", "NONE", ""):
+            return "DATA_UNAVAILABLE"
+        return "CAPITAL_RISK"
+
+    return "STRATEGY_FILTER"
+
+
+def classify_v2_primary_reason(
+    primary_reject_reason: Optional[str],
+    decision_status: Optional[str] = None,
+) -> str:
+    """Classify a persisted or live `primary_reject_reason` into `ACCEPTED` or one of the 3 rejection buckets."""
+    st = str(decision_status or "").upper().strip()
+    if st in ("ACCEPTED", "EXECUTED", "READY_FIRE"):
+        return "ACCEPTED"
+    rsn = str(primary_reject_reason or "").strip()
+    if ":" in rsn:
+        gate_name, detail = rsn.split(":", 1)
+        return classify_v2_rejection_category(gate_name, detail)
+    return classify_v2_rejection_category("", rsn)

@@ -26,6 +26,7 @@ from app.analytics.option_sniffer_v2.v2_config import (
 )
 from app.analytics.option_sniffer_v2.v2_data_contract import (
     check_cross_leg_skew,
+    classify_v2_rejection_category,
     sweep_observed_l5_book,
     validate_nifty_option_identity,
 )
@@ -568,6 +569,46 @@ def evaluate_book_a_intraday_credit_signal(
                     est_struct_loss = round(max(0.0, (width - est_credit) * target_qty + 120.0 * eff_lots), 2)
                     struct_ok = est_struct_loss <= eff_max_struct_inr
 
+    min_credit_gate = (
+        {
+            "name": "MinCredit",
+            "passed": credit_ok,
+            "evaluated": True,
+            "category": "STRATEGY_FILTER",
+            "current": f"{est_credit:.1f}pt",
+            "target": f">={float(spec['min_net_credit_pts']):.1f}pt",
+        }
+        if l5_ok
+        else {
+            "name": "MinCredit",
+            "passed": True,
+            "evaluated": False,
+            "status": "UNAVAILABLE_DUE_TO_L5",
+            "category": "DATA_UNAVAILABLE",
+            "current": "UNAVAILABLE_DUE_TO_L5",
+            "target": f">={float(spec['min_net_credit_pts']):.1f}pt",
+        }
+    )
+    struct_risk_gate = (
+        {
+            "name": "StructRisk",
+            "passed": struct_ok,
+            "evaluated": True,
+            "category": "CAPITAL_RISK",
+            "current": f"Rs{est_struct_loss:,.0f}",
+            "target": f"<=Rs{eff_max_struct_inr:,.0f}",
+        }
+        if l5_ok
+        else {
+            "name": "StructRisk",
+            "passed": True,
+            "evaluated": False,
+            "status": "UNAVAILABLE_DUE_TO_L5",
+            "category": "DATA_UNAVAILABLE",
+            "current": "UNAVAILABLE_DUE_TO_L5",
+            "target": f"<=Rs{eff_max_struct_inr:,.0f}",
+        }
+    )
     gates = [
         {
             "name": "FriCalDTE",
@@ -593,19 +634,12 @@ def evaluate_book_a_intraday_credit_signal(
             "current": l5_reason,
             "target": f"sync {eff_lots}L BUY wing + SELL short",
         },
-        {
-            "name": "MinCredit",
-            "passed": credit_ok,
-            "current": f"{est_credit:.1f}pt",
-            "target": f">={float(spec['min_net_credit_pts']):.1f}pt",
-        },
-        {
-            "name": "StructRisk",
-            "passed": struct_ok,
-            "current": f"Rs{est_struct_loss:,.0f}",
-            "target": f"<=Rs{eff_max_struct_inr:,.0f}",
-        },
+        min_credit_gate,
+        struct_risk_gate,
     ]
+    for g in gates:
+        g.setdefault("evaluated", True)
+        g.setdefault("category", classify_v2_rejection_category(str(g.get("name") or ""), str(g.get("current") or "")))
     all_passed = all(g["passed"] for g in gates)
     reject_reason = None if all_passed else next((f"{g['name']}:{g['current']}" for g in gates if not g["passed"]), "BLOCKED")
     return {
