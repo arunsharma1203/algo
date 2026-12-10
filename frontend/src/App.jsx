@@ -22,6 +22,7 @@ import OptionSniffer from './pages/OptionSniffer';
 import OptionSnifferAdvance from './pages/OptionSnifferAdvance';
 import TradeAgent from './pages/TradeAgent';
 const OptionSnifferAdvanceV2 = React.lazy(() => import('./pages/OptionSnifferAdvanceV2'));
+const IronCondorSniffer = React.lazy(() => import('./pages/IronCondorSniffer'));
 import { LiveIndicatorProvider } from './context/LiveIndicatorContext';
 import { API_BASE } from './services/api';
 import ErrorBoundary from './components/common/ErrorBoundary';
@@ -319,6 +320,7 @@ function App() {
               <LinkItem collapsed={sidebarCollapsed} to="/option-sniffer" aliases={['/option-buying', '/options-sniffer', '/options', '/option-f']} icon={Radio} label="Option Sniffer" onClick={() => setMobileNavOpen(false)} />
               <LinkItem collapsed={sidebarCollapsed} to="/option-sniffer-advance" aliases={['/option-advance', '/options-advance']} icon={Zap} label="Option Sniffer Advance" onClick={() => setMobileNavOpen(false)} />
               <LinkItem collapsed={sidebarCollapsed} to="/option-sniffer-advance-v2" aliases={['/v2-option-sniffer']} icon={ShieldCheck} label="V2 Option Sniffer" onClick={() => setMobileNavOpen(false)} />
+              <LinkItem collapsed={sidebarCollapsed} to="/iron-condor" icon={ShieldCheck} label="Iron Condor Sniffer" onClick={() => setMobileNavOpen(false)} />
 
 
               <div className="mt-auto pt-6">
@@ -428,6 +430,11 @@ function App() {
                       </React.Suspense>
                     }
                   />
+                  <Route path="/iron-condor" element={
+                    <React.Suspense fallback={<div className="p-8 text-slate-500">Loading Iron Condor paper workspace…</div>}>
+                      <IronCondorSniffer />
+                    </React.Suspense>
+                  } />
                   <Route path="/trade-agent" element={<TradeAgent />} />
                   <Route path="/agent" element={<TradeAgent />} />
                   <Route path="/sentinel" element={<TradeAgent />} />

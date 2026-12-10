@@ -655,6 +655,11 @@ app.include_router(option_sniffer_v2_router)
 from app.api.option_sniffer_v2_live_api import router as option_sniffer_v2_live_router
 app.include_router(option_sniffer_v2_live_router)
 
+# Independent paper ledger and read-only feed access; uses the existing scheduler.
+from app.api.iron_condor_api import router as iron_condor_router, register_paper_job
+app.include_router(iron_condor_router)
+register_paper_job(scheduler)
+
 try:
     from app.api.trade_agent import router as trade_agent_router
     app.include_router(trade_agent_router, prefix="/api", tags=["trade_agent"])

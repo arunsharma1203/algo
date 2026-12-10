@@ -1083,7 +1083,7 @@ class OptionStreamManager:
             or meta.get("is_active_position_leg")
         ):
             return True
-        if meta.get("is_pinned_active_leg") and not meta.get("v2_owned_only"):
+        if meta.get("is_pinned_active_leg") and not meta.get("v2_owned_only") and not meta.get("secondary_owned_only"):
             return True
         return False
 
@@ -1201,18 +1201,25 @@ class OptionStreamManager:
                 if ik in current_owner_keys:
                     reused.append(ik)
                     continue
-                projected_total = len(self._key_to_contract) + len(to_pin) + 1
+                projected_total = len(self._key_to_contract) + (0 if already_present else 1)
                 if (
-                    len(current_owner_keys) + len(to_pin) >= int(max_owner_pins)
+                    len(current_owner_keys) >= int(max_owner_pins)
                     or projected_total + int(v1_headroom) > int(soft_cap)
                 ):
                     skipped_headroom.append(ik)
                     continue
-                tagged = dict(c)
+                existing_meta = self._key_to_contract.get(ik) if already_present else None
+                tagged = {**existing_meta, **c} if isinstance(existing_meta, dict) else dict(c)
                 if owner_u == "V2" and not already_present:
                     tagged["v2_owned_only"] = True
-                else:
-                    tagged.pop("v2_owned_only", None)
+                    tagged["secondary_owned_only"] = True
+                elif isinstance(existing_meta, dict):
+                    if existing_meta.get("v2_owned_only"):
+                        tagged["v2_owned_only"] = True
+                    if existing_meta.get("secondary_owned_only"):
+                        tagged["secondary_owned_only"] = True
+                elif owner_u != "V1":
+                    tagged["secondary_owned_only"] = True
                 self._pin_owners_by_key.setdefault(ik, set()).add(owner_u)
                 self._key_to_contract[ik] = tagged
                 tsym = c.get("trading_symbol")
@@ -1263,7 +1270,7 @@ class OptionStreamManager:
                     retained_for_other_owner.append(ik)
                     continue
                 meta = self._key_to_contract.get(ik)
-                if isinstance(meta, dict) and meta.get("v2_owned_only"):
+                if isinstance(meta, dict) and (meta.get("v2_owned_only") or meta.get("secondary_owned_only")):
                     self._key_to_contract.pop(ik, None)
                     released_from_stream.append(ik)
                 elif owner_u == "V1" and isinstance(meta, dict) and meta.get("is_pinned_active_leg"):
