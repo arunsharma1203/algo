@@ -1,5 +1,5 @@
 {
-  "protocol_id": "NIFTY_IRON_CONDOR_PAPER_V2_DUAL_SLEEVE",
+  "protocol_id": "NIFTY_IRON_CONDOR_PAPER_V2_APLUS",
   "simulation_mode": true,
   "validation_status": "UNVALIDATED_FORWARD_PAPER",
   "underlying": "NIFTY",
@@ -20,6 +20,10 @@
   "max_adx14": 25.0,
   "max_er20": 0.35,
   "max_atr_ratio": 1.25,
+  "max_india_vix": 22.0,
+  "max_vix_intraday_chg_pct": 8.0,
+  "min_vrp_ratio": 1.05,
+  "min_vrp_diff_pts": 1.0,
   "max_abs_net_delta": 0.15,
   "min_credit_to_roundtrip_cost": 3.0,
   "require_positive_net_theta": true,
@@ -56,6 +60,10 @@
       "min_net_profit_target_inr": 300.0,
       "stop_loss_net_inr": 2500.0,
       "stop_credit_loss_fraction": 0.75,
+      "ratchet_activation_net_fraction": 0.22,
+      "ratchet_activation_min_inr": 200.0,
+      "ratchet_lock_net_pnl_inr": 50.0,
+      "max_short_abs_delta_exit": 0.55,
       "max_open": 1,
       "max_packages_per_day": 1,
       "max_packages_per_expiry": 1
@@ -74,8 +82,13 @@
       "squareoff": "14:45",
       "short_delta_min": 0.15,
       "short_delta_max": 0.38,
-      "short_delta_max_far_dte": 0.35,
+      "short_delta_max_far_dte": 0.32,
       "far_dte_delta_cutoff": 5,
+      "far_dte_min_short_distance_pts": 125.0,
+      "far_dte_min_tent_width_pts": 250.0,
+      "friday_short_delta_max": 0.28,
+      "friday_min_short_distance_pts": 150.0,
+      "friday_min_tent_width_pts": 300.0,
       "short_delta_target": 0.25,
       "wing_widths_pts": [100, 150],
       "min_short_distance_sigma": 0.50,
@@ -87,10 +100,13 @@
       "profit_capture_net_fraction": 0.35,
       "min_net_profit_target_inr": 400.0,
       "stop_loss_net_inr": 2500.0,
+      "ratchet_activation_net_fraction": 0.22,
+      "ratchet_activation_min_inr": 300.0,
+      "ratchet_lock_net_pnl_inr": 50.0,
       "max_open": 1,
       "max_packages_per_day": 1,
       "max_packages_per_expiry": 1
     }
   },
-  "note": "Dual-sleeve research defaults (N=3/N=10 across 17 L5 sessions is statistically unvalidated forward paper only). Overnight gaps can exceed the -2500 INR stop up to 5500 INR structural wing loss, and paper reserves are not certified SPAN. No broker orders, shared-ledger writes, or model fitting."
+  "note": "A+ structural upgrades (causal VRP, India VIX regime/spike gate, Friday/far-DTE gap buffers, close-only breakeven ratchet, 0-DTE delta-breach cut). Unvalidated forward paper (N=3/N=10 prior baseline); 40-60 forward paper sessions required before any profitability claim. Overnight gaps can exceed the -2500 INR stop up to 5500 INR structural wing loss."
 }

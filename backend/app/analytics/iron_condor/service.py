@@ -1,4 +1,4 @@
-"""Paper-only Dual-Sleeve cycle, causal capital reservations, bounded pinning, and durable audit history.
+"""Paper-only Dual-Sleeve cycle, causal capital reservations, profit-lock ratchet, and durable audit history.
 
 No brokers, live adapters, old orchestrator constructors, background threads,
 unbounded subscription mutations, or shared database writes exist in this module.
@@ -16,6 +16,7 @@ from .ledger import CondorLedger
 from .strategy import (
     SLEEVE_ORDER,
     _net_exit_thresholds,
+    _ratchet_thresholds,
     config_hash,
     ist_time,
     load_protocol,
@@ -80,7 +81,6 @@ class IronCondorService:
             if not p.get("last_mark_at"):
                 return True
             if not in_session:
-                # Overnight / weekend priced multi-day positions display their last closing mark without false outage alert.
                 return False
             age_ms = (ref_now - ist_time(datetime.fromisoformat(p["last_mark_at"]))).total_seconds() * 1000.0
             return age_ms > stale_grace_ms
@@ -114,6 +114,13 @@ class IronCondorService:
                 "reserved_inr": round(sum(float(p.get("risk_reserve_inr") or 0.0) for p in s_open), 2),
             }
 
+        latest_t = ((view.get("assessment") or {}).get("telemetry") or {})
+        v2_cnt = latest_t.get("v2_short_vol_open_count")
+        short_vol_overlap = {
+            "v2_book_a_open": v2_cnt,
+            "overlap_warning": bool(isinstance(v2_cnt, int) and v2_cnt > 0 and len(open_packages) > 0),
+        }
+
         return {
             "simulation_mode": True,
             "live_capable": False,
@@ -122,6 +129,7 @@ class IronCondorService:
             "validation_status": "UNVALIDATED_FORWARD_PAPER",
             "cycle_error": self._last_error,
             "pin_status": self._pin_status,
+            "short_vol_overlap": short_vol_overlap,
             **view,
             "portfolio": {
                 "closed_trades": totals[0],
@@ -141,7 +149,7 @@ class IronCondorService:
             "execution": {
                 "fill_model": "OBSERVED_DEPTH_SNAPSHOT_PAPER_NOT_BROKER_ACK",
                 "expiry": "Dual-sleeve: 0-DTE expiry intraday + 1–7 DTE multi-day theta hold",
-                "holding": "Sleeve-specific: intraday 15:15 exit vs multi-day hold until net target/stop/expiry",
+                "holding": "Sleeve-specific: intraday 15:15 exit vs multi-day hold until net target/ratchet/stop/expiry",
                 "margin": "Own paper loss/wing reserves, not certified broker SPAN",
                 "feed": "Read-only NIFTY feed; bounded owner pins active only for open packages",
             },
@@ -159,7 +167,6 @@ class IronCondorService:
             scan_id = f"{day}_{now.strftime('%H%M')}_{proto_h[:12]}"
             assessment.update(observed_at=stamp, bar_ts=snapshot.get("bar_ts"), protocol_hash=proto_h, scan_id=scan_id)
 
-            # Fast read-only pre-check to suppress redundant 5-second flat-state SQLite writes (M1)
             sleeves_assess = assessment.get("sleeves") or {}
             can_open_any = any(
                 isinstance(sa, dict) and sa.get("candidate") and sa.get("status") == "READY_PAPER"
@@ -192,8 +199,6 @@ class IronCondorService:
             with self.ledger.write() as conn:
                 open_rows = conn.execute("SELECT payload_json FROM ic_packages WHERE status != 'CLOSED'").fetchall()
                 open_pre = [json.loads(r[0]) for r in open_rows]
-                # Snapshot pre-cycle realized & reserved BEFORE exits so entries in cycle t
-                # NEVER reuse capital or slots released by an exit in cycle t.
                 all_realized_pre = float(
                     conn.execute("SELECT COALESCE(sum(net_pnl), 0) FROM ic_packages WHERE status = 'CLOSED'").fetchone()[0]
                 )
@@ -256,6 +261,7 @@ class IronCondorService:
                         continue
 
                     acc = mark["accounting"]
+                    net_now = float(acc["net_pnl"])
                     target_net = p.get("target_net_pnl_inr")
                     stop_net = p.get("stop_net_pnl_inr")
                     if target_net is None or stop_net is None:
@@ -264,6 +270,27 @@ class IronCondorService:
                             float(p.get("entry_est_friction_inr") or acc.get("total_friction") or 0.0),
                             exit_cfg,
                         )
+
+                    # Close-only monotonic breakeven ratchet (Upgrade 4)
+                    act_net = p.get("ratchet_activation_net_pnl_inr")
+                    lock_net = p.get("ratchet_lock_net_pnl_inr")
+                    if (act_net is None or lock_net is None) and ("ratchet_activation_net_fraction" in exit_cfg):
+                        act_net, lock_net = _ratchet_thresholds(
+                            float(p["credit_inr"]),
+                            float(p.get("entry_est_friction_inr") or acc.get("total_friction") or 0.0),
+                            exit_cfg,
+                        )
+                    prev_best = p.get("best_mark_net_pnl_inr")
+                    best_net = net_now if prev_best is None else max(float(prev_best), net_now)
+                    ratchet_stop = p.get("ratchet_stop_net_pnl_inr")
+                    if act_net is not None and lock_net is not None and best_net >= float(act_net):
+                        ratchet_stop = float(lock_net) if ratchet_stop is None else max(float(ratchet_stop), float(lock_net))
+
+                    max_delta_exit = p.get("max_short_abs_delta_exit")
+                    if max_delta_exit is None:
+                        max_delta_exit = exit_cfg.get("max_short_abs_delta_exit")
+                    short_max_delta = mark.get("short_max_abs_delta")
+
                     reason = None
                     if due:
                         if day > exp_s or (holding_mode == "INTRADAY" and day > p["entry_day"]):
@@ -272,15 +299,26 @@ class IronCondorService:
                             reason = "EXPIRY_CUTOFF"
                         else:
                             reason = "EOD_SQUAREOFF"
-                    elif acc["net_pnl"] <= float(stop_net):
+                    elif net_now <= float(stop_net):
                         reason = "PACKAGE_RISK_STOP"
-                    elif acc["net_pnl"] >= float(target_net):
+                    elif (
+                        max_delta_exit is not None
+                        and short_max_delta is not None
+                        and float(short_max_delta) >= float(max_delta_exit)
+                    ):
+                        reason = "GAMMA_DELTA_BREACH_STOP"
+                    elif ratchet_stop is not None and net_now <= float(ratchet_stop):
+                        reason = "PROFIT_LOCK_RATCHET_STOP"
+                    elif net_now >= float(target_net):
                         reason = "CREDIT_CAPTURE_TARGET"
 
                     p.update(
                         mark_status="PRICED",
                         mark_reason=None,
-                        mark_net_pnl=acc["net_pnl"],
+                        mark_net_pnl=net_now,
+                        best_mark_net_pnl_inr=round(best_net, 2),
+                        ratchet_stop_net_pnl_inr=ratchet_stop,
+                        last_short_max_abs_delta=short_max_delta,
                         last_mark_at=stamp,
                         last_accounting=acc,
                     )
@@ -289,7 +327,7 @@ class IronCondorService:
                             status="CLOSED",
                             exited_at=stamp,
                             exit_reason=reason,
-                            net_pnl=acc["net_pnl"],
+                            net_pnl=net_now,
                             accounting=acc,
                         )
                     self.ledger.save_package(conn, p)
@@ -361,21 +399,27 @@ class IronCondorService:
 
                     if cand and not reasons and sa.get("status") == "READY_PAPER":
                         init_mark = mark_package(cand["legs"], snapshot["quotes"], now, sleeve_cfg, day)
-                        mark_fields = (
-                            {
+                        if init_mark["ok"]:
+                            init_net = init_mark["accounting"]["net_pnl"]
+                            mark_fields = {
                                 "mark_status": "PRICED",
                                 "mark_reason": None,
-                                "mark_net_pnl": init_mark["accounting"]["net_pnl"],
+                                "mark_net_pnl": init_net,
+                                "best_mark_net_pnl_inr": init_net,
+                                "ratchet_stop_net_pnl_inr": None,
+                                "last_short_max_abs_delta": init_mark.get("short_max_abs_delta"),
                                 "last_mark_at": stamp,
                                 "last_accounting": init_mark["accounting"],
                             }
-                            if init_mark["ok"]
-                            else {
+                        else:
+                            mark_fields = {
                                 "mark_status": "AWAITING_NEXT_OBSERVED_BOOK",
                                 "mark_reason": init_mark.get("reason"),
                                 "mark_net_pnl": None,
+                                "best_mark_net_pnl_inr": None,
+                                "ratchet_stop_net_pnl_inr": None,
+                                "last_short_max_abs_delta": None,
                             }
-                        )
                         p_new = {
                             **cand,
                             "package_id": "ic_" + uuid.uuid4().hex[:16],
@@ -401,7 +445,6 @@ class IronCondorService:
                         sa["status"] = "PORTFOLIO_BLOCKED"
                         any_sleeve_blocked = True
 
-                # Synchronize top-level summary view cleanly for backward compatibility
                 primary_sid = assessment.get("primary_sleeve")
                 primary_sa = sleeves_assess.get(primary_sid) if primary_sid else None
                 if any_sleeve_opened:
@@ -470,5 +513,4 @@ def scheduled_paper_cycle():
     try:
         get_service().cycle(now)
     except Exception:
-        # Surface failure in backend logs; never substitute successful empty results.
         logger.exception("Iron Condor isolated paper cycle failed")

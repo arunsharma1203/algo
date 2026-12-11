@@ -29,7 +29,7 @@ from app.analytics.option_sniffer.option_stream_manager import OptionStreamManag
 from app.data.database import set_test_db_override
 
 
-def _make_leg_quote(ts_ms: int, idx: int, exp: str, strike: float, ot: str, delta: float, theta: float, bid: float, ask: float) -> dict:
+def _make_leg_quote(ts_ms: int, exp: str, strike: float, ot: str, delta: float, theta: float, bid: float, ask: float) -> dict:
     return dict(
         instrument_key=f"NSE_FO|TEST_{exp}_{int(strike)}_{ot}",
         trading_symbol=f"NIFTY {int(strike)} {ot} {exp}",
@@ -59,7 +59,6 @@ def _make_leg_quote(ts_ms: int, idx: int, exp: str, strike: float, ot: str, delt
 def fixture_snapshot(now: datetime, include_0dte: bool = False, exp_0dte: str | None = None, exp_next: str = "2026-12-15"):
     ts = int(now.timestamp() * 1000)
     quotes = []
-    # Multi-Day next-expiry chain with 100pt wings around spot 26000 (0.30/0.16 deltas)
     rows = [
         (25750, "PE", -0.14, -7.0, 52.0, 52.3),
         (25800, "PE", -0.18, -8.5, 65.0, 65.3),
@@ -70,8 +69,8 @@ def fixture_snapshot(now: datetime, include_0dte: bool = False, exp_0dte: str | 
         (26200, "CE", 0.18, -8.5, 65.0, 65.3),
         (26250, "CE", 0.14, -7.0, 52.0, 52.3),
     ]
-    for i, (strike, ot, delta, theta, bid, ask) in enumerate(rows):
-        quotes.append(_make_leg_quote(ts, i, exp_next, strike, ot, delta, theta, bid, ask))
+    for strike, ot, delta, theta, bid, ask in rows:
+        quotes.append(_make_leg_quote(ts, exp_next, strike, ot, delta, theta, bid, ask))
 
     if include_0dte and exp_0dte:
         z_rows = [
@@ -84,8 +83,8 @@ def fixture_snapshot(now: datetime, include_0dte: bool = False, exp_0dte: str | 
             (26200, "CE", 0.10, -10.0, 8.0, 8.2),
             (26250, "CE", 0.06, -5.0, 4.0, 4.2),
         ]
-        for j, (strike, ot, delta, theta, bid, ask) in enumerate(z_rows, start=100):
-            quotes.append(_make_leg_quote(ts, j, exp_0dte, strike, ot, delta, theta, bid, ask))
+        for strike, ot, delta, theta, bid, ask in z_rows:
+            quotes.append(_make_leg_quote(ts, exp_0dte, strike, ot, delta, theta, bid, ask))
 
     return dict(
         quotes=quotes,
@@ -99,7 +98,17 @@ def fixture_snapshot(now: datetime, include_0dte: bool = False, exp_0dte: str | 
             atr_ratio=0.8,
             remaining_move_pts=100.0,
             daily_1d_sigma_pts=140.0,
+            morning_rv_ann_pct=11.0,
+            causal_ref_rv_ann_pct=11.0,
+            vrp_rv_basis="BLENDED_20D_MORNING_RV",
+            india_vix=14.5,
+            india_vix_open=14.3,
+            vix_intraday_chg_pct=1.4,
+            pcr_oi=1.05,
+            chain_net_gex_cr=120.0,
+            gex_regime_advisory="POSITIVE_NET_GEX",
             feed_upstream_lag_ms=60.0,
+            v2_short_vol_open_count=0,
         ),
         ml=dict(role="ADVISORY_ONLY", condor_calibrated=False, status="TEST_ONLY"),
     )
@@ -123,6 +132,30 @@ class FixtureGateway:
                 if q["strike"] in (25850, 26150, 25900, 26100):
                     new_bid = max(0.5, round(q["raw_bid"] * 0.45, 2))
                     new_ask = round(new_bid + 0.2, 2)
+                    q["raw_bid"], q["raw_ask"] = new_bid, new_ask
+                    q["depth_levels"] = [dict(bid_p=new_bid, bid_q=650, ask_p=new_ask, ask_q=650)]
+        elif self.mode == "ratchet_arm":
+            # Net profit rises above +22% activation (~28%), without hitting +35% profit target
+            for q in s["quotes"]:
+                if q["strike"] in (25850, 26150):
+                    new_bid = round(q["raw_bid"] * 0.88, 2)
+                    new_ask = round(new_bid + 0.15, 2)
+                    q["raw_bid"], q["raw_ask"] = new_bid, new_ask
+                    q["depth_levels"] = [dict(bid_p=new_bid, bid_q=650, ask_p=new_ask, ask_q=650)]
+        elif self.mode == "ratchet_pullback":
+            # Shorts expand back past entry breakeven -> net MTM drops below +Rs50 ratchet lock!
+            for q in s["quotes"]:
+                if q["strike"] in (25850, 26150):
+                    new_bid = round(q["raw_bid"] * 1.02, 2)
+                    new_ask = round(new_bid + 0.15, 2)
+                    q["raw_bid"], q["raw_ask"] = new_bid, new_ask
+                    q["depth_levels"] = [dict(bid_p=new_bid, bid_q=650, ask_p=new_ask, ask_q=650)]
+        elif self.mode == "gamma_breach":
+            # Short 0-DTE call delta blows out >= 0.55 while loss is still moderate (not yet -Rs2,500)
+            for q in s["quotes"]:
+                if q["strike"] == 26100 and q["option_type"] == "CE":
+                    q["delta"] = 0.58
+                    new_bid, new_ask = 38.0, 38.2
                     q["raw_bid"], q["raw_ask"] = new_bid, new_ask
                     q["depth_levels"] = [dict(bid_p=new_bid, bid_q=650, ask_p=new_ask, ask_q=650)]
         return s
@@ -164,6 +197,7 @@ class TestIronCondor(unittest.TestCase):
         self.assertFalse(result["live_capable"])
         self.assertIn("by_sleeve", result["portfolio"])
         self.assertIn("pin_status", result)
+        self.assertIn("short_vol_overlap", result)
 
     def test_cannot_target_other_database_or_symlink(self):
         with self.assertRaises(ValueError):
@@ -204,9 +238,89 @@ class TestIronCondor(unittest.TestCase):
         self.assertTrue(risk["is_defined_risk"])
         self.assertGreater(c["target_net_pnl_inr"], 0.0)
         self.assertLess(c["stop_net_pnl_inr"], 0.0)
+        self.assertGreater(c["ratchet_activation_net_pnl_inr"], 0.0)
+        self.assertEqual(c["ratchet_lock_net_pnl_inr"], 50.0)
         self.assertGreaterEqual(c["risk_reserve_inr"], risk["buy_first_incomplete_leg_exposure_inr"])
         self.assertEqual(c["accounting_preview"]["executed_orders"], 8)
         self.assertEqual(c["accounting_preview"]["brokerage"], 160)
+
+    def test_aplus_vrp_gate_blocks_poor_iv_and_allows_rich_iv(self):
+        # Negative VRP (ATM IV=14.0 vs causal RV=15.0) MUST reject!
+        s_bad = fixture_snapshot(self.now)
+        s_bad["telemetry"]["causal_ref_rv_ann_pct"] = 15.0
+        r_bad = select_condor(s_bad, self.now, self.cfg)
+        self.assertIsNone(r_bad["candidate"])
+        vrp_gate = next(g for g in r_bad["gates"] if g["name"] == "Volatility Risk Premium (VRP)")
+        self.assertFalse(vrp_gate["passed"])
+
+        # Missing RV MUST fail closed!
+        s_none = fixture_snapshot(self.now)
+        s_none["telemetry"]["causal_ref_rv_ann_pct"] = None
+        s_none["telemetry"]["morning_rv_ann_pct"] = None
+        self.assertIsNone(select_condor(s_none, self.now, self.cfg)["candidate"])
+
+    def test_aplus_vix_regime_and_intraday_spike_gate(self):
+        # VIX > 22 blocks
+        s_hi = fixture_snapshot(self.now)
+        s_hi["telemetry"]["india_vix"] = 23.5
+        self.assertIsNone(select_condor(s_hi, self.now, self.cfg)["candidate"])
+
+        # Intraday VIX spike > +8% blocks even when level <= 22
+        s_spk = fixture_snapshot(self.now)
+        s_spk["telemetry"]["india_vix"] = 16.5
+        s_spk["telemetry"]["vix_intraday_chg_pct"] = 9.2
+        r_spk = select_condor(s_spk, self.now, self.cfg)
+        self.assertIsNone(r_spk["candidate"])
+        vix_gate = next(g for g in r_spk["gates"] if g["name"] == "India VIX regime")
+        self.assertFalse(vix_gate["passed"])
+
+        # Unquoted VIX falls back cleanly as advisory skip without false starvation
+        s_unq = fixture_snapshot(self.now)
+        s_unq["telemetry"]["india_vix"] = None
+        s_unq["telemetry"]["vix_intraday_chg_pct"] = None
+        self.assertIsNotNone(select_condor(s_unq, self.now, self.cfg)["candidate"])
+
+    def test_aplus_friday_weekend_gap_buffer_enforces_wider_shorts(self):
+        fri = datetime(2026, 12, 11, 11, 0, tzinfo=IST)
+        # Only tight 100pt / 0.32-delta shorts available -> Friday MUST reject (< 150pt & > 0.28 delta)!
+        s_tight = fixture_snapshot(fri)
+        s_tight["quotes"] = [
+            q for q in s_tight["quotes"]
+            if q["strike"] in (25800, 25900, 26100, 26200)
+        ]
+        r_tight = select_condor_for_sleeve(s_tight, fri, self.cfg, "MULTIDAY_THETA_HOLD")
+        self.assertIsNone(r_tight["candidate"])
+
+        # Full chain including 25850/26150 (150pt OTM, 0.25 delta <= 0.28) passes on Friday!
+        r_ok = select_condor_for_sleeve(fixture_snapshot(fri), fri, self.cfg, "MULTIDAY_THETA_HOLD")
+        self.assertIsNotNone(r_ok["candidate"])
+        self.assertEqual(r_ok["candidate"]["short_put"], 25850.0)
+        self.assertEqual(r_ok["candidate"]["short_call"], 26150.0)
+
+    def test_aplus_profit_lock_ratchet_and_0dte_gamma_breach_stop(self):
+        # 1. Profit-lock ratchet on Multi-Day: arms above +22% (Rs300), locks +Rs50, triggers on pullback
+        svc = IronCondorService(self.path, self.gateway)
+        svc.cycle(self.now)
+        self.gateway.mode = "ratchet_arm"
+        r_arm = svc.cycle(self.now + timedelta(minutes=1))
+        pkg = r_arm["packages"][0]
+        self.assertEqual(pkg["status"], "OPEN")
+        self.assertEqual(pkg["ratchet_stop_net_pnl_inr"], 50.0)
+        self.gateway.mode = "ratchet_pullback"
+        r_stop = svc.cycle(self.now + timedelta(minutes=2))
+        self.assertEqual(r_stop["packages"][0]["status"], "CLOSED")
+        self.assertEqual(r_stop["packages"][0]["exit_reason"], "PROFIT_LOCK_RATCHET_STOP")
+
+        # 2. 0-DTE Gamma/Delta breach stop when short |delta| >= 0.55
+        p2 = str(Path(self.tmp.name) / "ic_test_gamma.db")
+        gw2 = FixtureGateway(include_0dte=True)
+        svc2 = IronCondorService(p2, gw2)
+        svc2.cycle(self.now)
+        gw2.mode = "gamma_breach"
+        r_gam = svc2.cycle(self.now + timedelta(minutes=1))
+        by_s = {p["sleeve_id"]: p for p in r_gam["packages"]}
+        self.assertEqual(by_s["INTRADAY_0DTE_EXPIRY"]["status"], "CLOSED")
+        self.assertEqual(by_s["INTRADAY_0DTE_EXPIRY"]["exit_reason"], "GAMMA_DELTA_BREACH_STOP")
 
     def test_missing_stale_future_and_crossed_books_fail_closed(self):
         q = fixture_snapshot(self.now)["quotes"][0]
@@ -222,19 +336,15 @@ class TestIronCondor(unittest.TestCase):
             self.assertEqual(depth_fill({**q, **changes}, "BUY", 65, self.now, self.cfg)["reason"], reason)
 
     def test_exit_spread_decoupling_allows_decaying_wings_while_entry_guards_wide_books(self):
-        # 0.40 / 0.45 is 1 tick wide (11.76% > 2.5%): MUST be allowed on mark/exit AND entry tick allowance!
-        q_decay = _make_leg_quote(int(self.now.timestamp() * 1000), 1, "2026-12-08", 25800, "PE", -0.02, -1.0, 0.40, 0.45)
+        q_decay = _make_leg_quote(int(self.now.timestamp() * 1000), "2026-12-08", 25800, "PE", -0.02, -1.0, 0.40, 0.45)
         self.assertTrue(depth_fill(q_decay, "SELL", 65, self.now, self.cfg, for_exit=True)["ok"])
         self.assertTrue(depth_fill(q_decay, "BUY", 65, self.now, self.cfg, for_exit=False)["ok"])
-        # Genuinely illiquid wide quote (10.0 / 12.0 = 18% and 2.0pt > 0.25pt): MUST fail entry, still pass exit
-        q_wide = _make_leg_quote(int(self.now.timestamp() * 1000), 2, "2026-12-08", 25800, "PE", -0.10, -5.0, 10.0, 12.0)
+        q_wide = _make_leg_quote(int(self.now.timestamp() * 1000), "2026-12-08", 25800, "PE", -0.10, -5.0, 10.0, 12.0)
         self.assertEqual(depth_fill(q_wide, "BUY", 65, self.now, self.cfg, for_exit=False)["reason"], "SPREAD_TOO_WIDE")
         self.assertTrue(depth_fill(q_wide, "BUY", 65, self.now, self.cfg, for_exit=True)["ok"])
 
     def test_missing_wing_does_not_make_a_naked_short(self):
         s = fixture_snapshot(self.now)
-        s["quotes"] = s["quotes"][1:]
-        # Should still abstain if wing missing for the sole remaining PE or work only if another complete pair exists
         s_only_missing_wing = {**s, "quotes": [q for q in s["quotes"] if not (q["option_type"] == "PE" and q["strike"] in (25750, 25800))]}
         self.assertIsNone(select_condor(s_only_missing_wing, self.now, self.cfg)["candidate"])
 
@@ -285,7 +395,6 @@ class TestIronCondor(unittest.TestCase):
     def test_multiday_sigma_does_not_collapse_late_in_session(self):
         late_now = self.now.replace(hour=14, minute=25)
         s = fixture_snapshot(late_now)
-        # Even if remaining_move_pts today is tiny (20pt), MULTIDAY uses daily_1d_sigma_pts (140pt) + min_short_distance_pts (100pt)
         s["telemetry"]["remaining_move_pts"] = 20.0
         s["telemetry"]["daily_1d_sigma_pts"] = 140.0
         r = select_condor_for_sleeve(s, late_now, self.cfg, "MULTIDAY_THETA_HOLD")
@@ -306,17 +415,15 @@ class TestIronCondor(unittest.TestCase):
         view = self.service.status(self.now)
         self.assertEqual(len(view["packages"]), 1)
         self.assertEqual(view["portfolio"]["open_packages"], 1)
-        # Honest immediate mark on entry (no false unpriced_exposure flash!)
         self.assertEqual(view["packages"][0]["mark_status"], "PRICED")
         self.assertFalse(view["portfolio"]["unpriced_exposure"])
 
     def test_missing_exit_keeps_exposure_and_reserve_on_0dte(self):
         self.gateway.include_0dte = True
         svc = IronCondorService(self.path, self.gateway)
-        svc.cycle(self.now)  # opens both 0DTE and MULTIDAY
+        svc.cycle(self.now)
         reserve = svc.status(self.now)["portfolio"]["reserved_inr"]
         self.gateway.mode = "missing"
-        # Same day 15:15 -> 0DTE goes EXIT_PENDING; MULTIDAY not overdue yet (UNPRICED)
         result = svc.cycle(self.now.replace(hour=15, minute=15))
         by_s = {p["sleeve_id"]: p for p in result["packages"]}
         self.assertEqual(by_s["INTRADAY_0DTE_EXPIRY"]["status"], "EXIT_PENDING")
@@ -331,7 +438,6 @@ class TestIronCondor(unittest.TestCase):
         svc.cycle(self.now)
         self.gateway.mode = "missing"
         self.gateway.expiry_close_spot = 26000.0
-        # Next morning after 2026-12-08 expiry: 0-DTE should cash settle cleanly via close proxy without zombie lock!
         res = svc.cycle(self.now + timedelta(days=1))
         by_s = {p["sleeve_id"]: p for p in res["packages"]}
         self.assertEqual(by_s["INTRADAY_0DTE_EXPIRY"]["status"], "CLOSED")
@@ -348,7 +454,6 @@ class TestIronCondor(unittest.TestCase):
         svc.ledger.set_entries_enabled(False)
         r = svc.cycle(self.now.replace(hour=15, minute=15))
         by_s = {p["sleeve_id"]: p for p in r["packages"]}
-        # 0-DTE closes at 15:15 EOD_SQUAREOFF; MULTIDAY stays OPEN cleanly across Day 1 15:15!
         self.assertEqual(by_s["INTRADAY_0DTE_EXPIRY"]["status"], "CLOSED")
         self.assertEqual(by_s["INTRADAY_0DTE_EXPIRY"]["exit_reason"], "EOD_SQUAREOFF")
         self.assertEqual(by_s["INTRADAY_0DTE_EXPIRY"]["accounting"]["executed_orders"], 8)
@@ -364,13 +469,11 @@ class TestIronCondor(unittest.TestCase):
         self.assertEqual(r["portfolio"]["open_packages"], 0)
 
     def test_causal_capital_conservation_blocks_same_cycle_reuse(self):
-        # Start with capital enough for only 1 package (e.g. 16k), open MULTIDAY, then hit profit exit -> next sleeve in SAME cycle must NOT reuse freed capital!
         tight_cfg = {**self.cfg, "starting_capital_inr": 15000.0}
         self.gateway.include_0dte = False
         svc = IronCondorService(self.path, self.gateway, tight_cfg)
         svc.cycle(self.now)
         self.assertEqual(svc.status(self.now)["portfolio"]["open_packages"], 1)
-        # Switch on 0DTE + profit exit on same cycle -> 0DTE entry in same cycle still sees pre_cycle_reserved!
         self.gateway.include_0dte = True
         self.gateway.mode = "profit"
         r = svc.cycle(self.now + timedelta(minutes=1))
@@ -378,18 +481,14 @@ class TestIronCondor(unittest.TestCase):
 
     def test_after_hours_status_shows_market_closed_last_mark_and_flat_write_churn_suppressed(self):
         self.service.cycle(self.now)
-        # After market hours on Tuesday evening -> should show MARKET_CLOSED_LAST_MARK, not unpriced_exposure!
         eve = self.now.replace(hour=19, minute=30)
         st = self.service.status(eve)
         self.assertFalse(st["portfolio"]["unpriced_exposure"])
         self.assertEqual(st["portfolio"]["mark_context"], "MARKET_CLOSED_LAST_MARK")
         self.assertIsNotNone(st["portfolio"]["equity_inr"])
 
-        # Flat-state write-churn suppression (Mon out-of-window)
         mon = datetime(2026, 12, 7, 10, 30, tzinfo=IST)
         p2 = str(Path(self.tmp.name) / "ic_test_churn.db")
-        svc2 = IronCondorService(p2, FixtureGateway())
-        # Force closed empty state on first non-entry scan -> writes 1 evaluation row; next scan in same minute skips write
         empty_cfg = {**self.cfg, "sleeves": {**self.cfg["sleeves"], "MULTIDAY_THETA_HOLD": {**self.cfg["sleeves"]["MULTIDAY_THETA_HOLD"], "enabled": False}}}
         svc2 = IronCondorService(p2, FixtureGateway(), empty_cfg)
         svc2.cycle(mon)
@@ -400,7 +499,6 @@ class TestIronCondor(unittest.TestCase):
         self.assertEqual(cnt, 1)
 
     def test_v1_to_v2_schema_migration_preserves_rows_and_cold_read(self):
-        # Create an authentic V1 ledger DB with UNIQUE(entry_day)
         v1_pkg = {
             "package_id": "ic_legacy001", "entry_day": "2026-12-01", "status": "CLOSED",
             "entered_at": "2026-12-01T10:30:00+05:30", "exited_at": "2026-12-01T15:15:00+05:30",
@@ -420,34 +518,27 @@ class TestIronCondor(unittest.TestCase):
                 "INSERT INTO ic_packages VALUES (?,?,?,?,?,?,?)",
                 (v1_pkg["package_id"], v1_pkg["entry_day"], "CLOSED", v1_pkg["entered_at"], v1_pkg["exited_at"], -220.0, json.dumps(v1_pkg)),
             )
-        # Cold read works BEFORE migration without modifying DB!
         cold = self.service.status(self.now)
         self.assertEqual(cold["packages"][0]["sleeve_id"], "LEGACY_V1")
-        # Write triggers atomic migration, preserving legacy row & allowing both sleeves on same day!
         self.gateway.include_0dte = True
         svc = IronCondorService(self.path, self.gateway)
         res = svc.cycle(self.now)
-        self.assertEqual(len(res["packages"]), 3)  # 1 legacy + 0DTE + MULTIDAY!
+        self.assertEqual(len(res["packages"]), 3)
 
     def test_non_starvation_across_mon_to_fri_week(self):
-        # Verify BOTH sleeves generate real trades across Mon..Fri without starvation!
         self.gateway.include_0dte = True
         svc = IronCondorService(self.path, self.gateway)
-        # Mon 2026-12-07 -> MULTIDAY opens on Tue 2026-12-08 (1 DTE)
         svc.cycle(datetime(2026, 12, 7, 10, 30, tzinfo=IST))
-        # Tue 2026-12-08 10:30 -> 0-DTE opens on 2026-12-08 while MULTIDAY manages, then closes at 14:45 EXPIRY_CUTOFF!
         svc.cycle(datetime(2026, 12, 8, 10, 30, tzinfo=IST))
         svc.cycle(datetime(2026, 12, 8, 14, 46, tzinfo=IST))
         svc.cycle(datetime(2026, 12, 8, 15, 15, tzinfo=IST))
-        # Wed 2026-12-09 -> MULTIDAY re-arms and opens on next weekly expiry 2026-12-15 (6 DTE)!
         r_wed = svc.cycle(datetime(2026, 12, 9, 10, 30, tzinfo=IST))
         by_sleeve = {p["sleeve_id"] for p in r_wed["packages"]}
         self.assertIn("MULTIDAY_THETA_HOLD", by_sleeve)
         self.assertIn("INTRADAY_0DTE_EXPIRY", by_sleeve)
-        self.assertEqual(len(r_wed["packages"]), 3)  # Mon->Tue multi-day + Tue 0-DTE + Wed multi-day!
+        self.assertEqual(len(r_wed["packages"]), 3)
 
     def test_stream_manager_owner_pin_r1_fixes(self):
-        # Verify R1: acquire_owned_pins up to 8 keys without double counting, clean secondary_owned_only release, zero V2 clobber!
         mgr = OptionStreamManager()
         with mgr._lock:
             mgr._ensure_pin_registry_locked()
@@ -461,14 +552,13 @@ class TestIronCondor(unittest.TestCase):
         ic_contracts = [
             {"instrument_key": f"NSE_FO|IC_{i}", "underlying": "NIFTY", "strike": 25700 + i * 50}
             for i in range(7)
-        ] + v2_c  # Total 8 pins! Must NOT fail at 4 due to old double-count bug!
+        ] + v2_c
         r_ic = mgr.acquire_owned_pins("IRON_CONDOR", ic_contracts, max_owner_pins=8, soft_cap=1400, v1_headroom=100)
         self.assertEqual(r_ic["skipped_due_to_headroom"], [])
         self.assertEqual(len(r_ic["pinned_exclusively"]) + len(r_ic["reused_existing_keys"]), 8)
         with mgr._lock:
             self.assertTrue(mgr._key_to_contract["NSE_FO|V2_SHARED"].get("v2_owned_only"))
 
-        # Releasing IRON_CONDOR must delete IC_0..IC_6 cleanly, while keeping V2_SHARED for V2!
         rel_ic = mgr.release_owned_pins("IRON_CONDOR")
         self.assertEqual(len(rel_ic["released_from_stream"]), 7)
         self.assertEqual(rel_ic["retained_for_other_owner"], ["NSE_FO|V2_SHARED"])
@@ -476,7 +566,6 @@ class TestIronCondor(unittest.TestCase):
             for i in range(7):
                 self.assertNotIn(f"NSE_FO|IC_{i}", mgr._key_to_contract)
             self.assertIn("NSE_FO|V2_SHARED", mgr._key_to_contract)
-        # Releasing V2 cleans up V2_SHARED completely
         rel_v2 = mgr.release_owned_pins("V2")
         self.assertEqual(rel_v2["released_from_stream"], ["NSE_FO|V2_SHARED"])
 

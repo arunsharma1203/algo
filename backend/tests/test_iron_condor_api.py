@@ -40,6 +40,7 @@ class TestIronCondorAPI(unittest.TestCase):
         self.assertFalse(r.json()['live_capable'])
         self.assertIn('by_sleeve', r.json()['portfolio'])
         self.assertIn('pin_status', r.json())
+        self.assertIn('short_vol_overlap', r.json())
 
     def test_settings_are_strict_and_only_control_paper_entries(self):
         for body in ({'entries_enabled':'true'},{'entries_enabled':True,'simulation_mode':False}):

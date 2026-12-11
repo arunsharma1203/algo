@@ -1,4 +1,4 @@
-"""Pure, causal Dual-Sleeve candidate selection and canonical four-leg accounting."""
+"""Pure, causal Dual-Sleeve candidate selection, VRP/VIX/gap-buffer gates, and canonical four-leg accounting."""
 from __future__ import annotations
 
 import hashlib
@@ -44,7 +44,6 @@ def resolve_sleeve_config(cfg: dict, sleeve_id: str | None = None) -> tuple[str,
     """Merges global protocol hygiene/risk defaults with sleeve-specific parameters."""
     sleeves = cfg.get("sleeves") or {}
     if not sleeves:
-        # Backward compatibility for flat test configs
         sid = sleeve_id or "INTRADAY_0DTE_EXPIRY"
         return sid, {**cfg, "sleeve_id": sid, "enabled": True, "holding_mode": "INTRADAY"}
     target_id = sleeve_id if sleeve_id in sleeves else next(iter(sleeves))
@@ -173,7 +172,13 @@ def mark_package(legs: list[dict], quotes: list[dict], now: datetime, cfg: dict,
     if max(timestamps) - min(timestamps) > cfg["max_cross_leg_skew_ms"]:
         return {"ok": False, "reason": "CROSS_LEG_SKEW"}
     acc = package_accounting(legs, day, [f["fill_price"] for f in fills])
-    return {"ok": True, "accounting": acc, "fills": fills}
+    short_deltas = [
+        abs(float(by_key[l["instrument_key"]]["delta"]))
+        for l in legs
+        if l["qty"] < 0 and finite(by_key[l["instrument_key"]].get("delta"))
+    ]
+    short_max_abs_delta = round(max(short_deltas), 4) if short_deltas else None
+    return {"ok": True, "accounting": acc, "fills": fills, "short_max_abs_delta": short_max_abs_delta}
 
 
 def _net_exit_thresholds(credit: float, est_friction: float, s_cfg: dict) -> tuple[float, float]:
@@ -191,8 +196,49 @@ def _net_exit_thresholds(credit: float, est_friction: float, s_cfg: dict) -> tup
     return target_net, -round(stop_mag, 2)
 
 
+def _ratchet_thresholds(credit: float, est_friction: float, s_cfg: dict) -> tuple[float, float]:
+    """Computes close-only breakeven ratchet activation & lock net P&L thresholds."""
+    net_credit_after_fees = max(0.0, credit - est_friction)
+    act_frac = float(s_cfg.get("ratchet_activation_net_fraction", 0.22))
+    act_min = float(s_cfg.get("ratchet_activation_min_inr", 200.0))
+    lock_lvl = float(s_cfg.get("ratchet_lock_net_pnl_inr", 50.0))
+    return round(max(act_min, act_frac * net_credit_after_fees), 2), round(lock_lvl, 2)
+
+
+def _compute_expiry_atm_iv(chain: list[dict], spot: float, now_ms: int, max_age_ms: int) -> float | None:
+    """Computes mean quoted ATM IV (%) for the target expiry from fresh quotes (nearest symmetric pair fallback)."""
+    if not finite(spot) or spot <= 0 or not chain:
+        return None
+    atm = round(spot / 50.0) * 50.0
+    valid_ivs: dict[tuple[float, str], float] = {}
+    for q in chain:
+        ot = q.get("option_type")
+        k = q.get("strike")
+        iv = q.get("iv")
+        if ot not in ("CE", "PE") or not finite(k) or not finite(iv) or iv <= 0:
+            continue
+        ts = q.get("depth_timestamp_ms")
+        if finite(ts) and ts > 0 and (now_ms - ts > max_age_ms or ts > now_ms):
+            continue
+        valid_ivs[(float(k), ot)] = float(iv)
+    for offset in (0.0, 50.0, 100.0):
+        sample = []
+        for s_off in ({0.0} if offset == 0.0 else (-offset, offset)):
+            k = atm + s_off
+            ce_iv = valid_ivs.get((k, "CE"))
+            pe_iv = valid_ivs.get((k, "PE"))
+            if ce_iv is not None:
+                sample.append(ce_iv)
+            if pe_iv is not None:
+                sample.append(pe_iv)
+        if sample:
+            return round(sum(sample) / len(sample), 4)
+    return None
+
+
 def select_condor_for_sleeve(snapshot: dict, now: datetime, cfg: dict, sleeve_id: str) -> dict:
     now = ist_time(now)
+    now_ms = int(now.timestamp() * 1000)
     sid, s_cfg = resolve_sleeve_config(cfg, sleeve_id)
     t = snapshot.get("telemetry") or {}
     gates = []
@@ -218,8 +264,45 @@ def select_condor_for_sleeve(snapshot: dict, now: datetime, cfg: dict, sleeve_id
         val = t.get(key)
         gate(name, finite(val) and val <= limit, f"{round(val, 3) if finite(val) else 'UNAVAILABLE'} ≤ {limit}")
 
+    vix_now = t.get("india_vix")
+    vix_chg = t.get("vix_intraday_chg_pct")
+    max_vix = float(s_cfg.get("max_india_vix", 22.0))
+    max_vix_chg = float(s_cfg.get("max_vix_intraday_chg_pct", 8.0))
+    if finite(vix_now):
+        vix_ok = float(vix_now) <= max_vix and (not finite(vix_chg) or float(vix_chg) <= max_vix_chg)
+        chg_str = f" (chg {float(vix_chg):+.1f}%)" if finite(vix_chg) else ""
+        vix_detail = f"VIX {float(vix_now):.2f}{chg_str} ≤ {max_vix:.1f}/+{max_vix_chg:.1f}%"
+    else:
+        vix_ok = True
+        vix_detail = "VIX not quoted (advisory skip)"
+    gate("India VIX regime", vix_ok, vix_detail)
+
     exp_label = "Today 0-DTE expiry" if max_dte == 0 else f"Next expiry ({min_dte}–{max_dte} DTE)"
     gate(exp_label, exp is not None, exp or (f"NO OBSERVED {min_dte}–{max_dte} DTE EXPIRY"))
+
+    spot = t.get("spot")
+    chain = [q for q in quotes if q.get("expiry") == exp and q.get("underlying") == "NIFTY"] if exp else []
+    atm_iv = _compute_expiry_atm_iv(chain, float(spot) if finite(spot) else 0.0, now_ms, int(s_cfg["max_quote_age_ms"]))
+    ref_rv = t.get("causal_ref_rv_ann_pct") if finite(t.get("causal_ref_rv_ann_pct")) else t.get("morning_rv_ann_pct")
+    min_vrp_ratio = float(s_cfg.get("min_vrp_ratio", 1.05))
+    min_vrp_diff = float(s_cfg.get("min_vrp_diff_pts", 1.0))
+    vrp_ratio = round(float(atm_iv) / float(ref_rv), 3) if (finite(atm_iv) and finite(ref_rv) and float(ref_rv) > 0) else None
+    vrp_diff = round(float(atm_iv) - float(ref_rv), 2) if (finite(atm_iv) and finite(ref_rv)) else None
+    vrp_ok = bool(vrp_ratio is not None and vrp_diff is not None and vrp_ratio >= min_vrp_ratio and vrp_diff >= min_vrp_diff)
+    vrp_meta = {
+        "atm_iv_pct": atm_iv,
+        "ref_rv_ann_pct": round(float(ref_rv), 2) if finite(ref_rv) else None,
+        "vrp_rv_basis": t.get("vrp_rv_basis"),
+        "vrp_ratio": vrp_ratio,
+        "vrp_diff_pts": vrp_diff,
+        "min_vrp_ratio": min_vrp_ratio,
+        "min_vrp_diff_pts": min_vrp_diff,
+    }
+    if vrp_ratio is not None and vrp_diff is not None:
+        vrp_detail = f"IV {atm_iv:.2f}% / RV {float(ref_rv):.2f}% ({vrp_ratio:.2f}x, {vrp_diff:+.2f}pt) ≥ {min_vrp_ratio:.2f}x & {min_vrp_diff:+.1f}pt"
+    else:
+        vrp_detail = "UNAVAILABLE (ATM IV or causal RV missing)"
+    gate("Volatility Risk Premium (VRP)", vrp_ok, vrp_detail)
 
     result = {
         "sleeve_id": sid,
@@ -229,6 +312,7 @@ def select_condor_for_sleeve(snapshot: dict, now: datetime, cfg: dict, sleeve_id
         "expiry": exp,
         "candidate": None,
         "candidates_checked": 0,
+        "vrp_meta": vrp_meta,
         "telemetry": t,
         "ml": snapshot.get("ml", {}),
         "reject_counts": {},
@@ -238,7 +322,6 @@ def select_condor_for_sleeve(snapshot: dict, now: datetime, cfg: dict, sleeve_id
         return result
 
     cal_dte = (datetime.strptime(exp, "%Y-%m-%d").date() - now.date()).days
-    spot = t.get("spot")
     sigma_key = "daily_1d_sigma_pts" if s_cfg.get("sigma_basis") == "DAILY_1D_RV_SIGMA" else "remaining_move_pts"
     sigma = t.get(sigma_key)
     if not finite(sigma) and sigma_key == "daily_1d_sigma_pts":
@@ -248,14 +331,26 @@ def select_condor_for_sleeve(snapshot: dict, now: datetime, cfg: dict, sleeve_id
         result["status"] = "WATCHING"
         return result
 
-    min_dist = max(float(s_cfg.get("min_short_distance_pts", 0.0)), float(s_cfg.get("min_short_distance_sigma", 0.5)) * float(sigma))
+    min_dist_floor = float(s_cfg.get("min_short_distance_pts", 0.0))
     min_tent = float(s_cfg.get("min_tent_width_pts", 0.0))
     d_min = float(s_cfg["short_delta_min"])
+    d_max = float(s_cfg["short_delta_max"])
     far_cutoff = int(s_cfg.get("far_dte_delta_cutoff", 99))
-    d_max = float(s_cfg["short_delta_max_far_dte"]) if (cal_dte >= far_cutoff and s_cfg.get("short_delta_max_far_dte") is not None) else float(s_cfg["short_delta_max"])
+    if sid == "MULTIDAY_THETA_HOLD":
+        if now.weekday() == 4:
+            min_dist_floor = max(min_dist_floor, float(s_cfg.get("friday_min_short_distance_pts", min_dist_floor)))
+            min_tent = max(min_tent, float(s_cfg.get("friday_min_tent_width_pts", min_tent)))
+            if s_cfg.get("friday_short_delta_max") is not None:
+                d_max = min(d_max, float(s_cfg["friday_short_delta_max"]))
+        elif cal_dte >= far_cutoff:
+            min_dist_floor = max(min_dist_floor, float(s_cfg.get("far_dte_min_short_distance_pts", min_dist_floor)))
+            min_tent = max(min_tent, float(s_cfg.get("far_dte_min_tent_width_pts", min_tent)))
+            if s_cfg.get("short_delta_max_far_dte") is not None:
+                d_max = min(d_max, float(s_cfg["short_delta_max_far_dte"]))
+
+    min_dist = max(min_dist_floor, float(s_cfg.get("min_short_distance_sigma", 0.5)) * float(sigma))
     d_tgt = float(s_cfg.get("short_delta_target", 0.22))
 
-    chain = [q for q in quotes if q.get("expiry") == exp and q.get("underlying") == "NIFTY"]
     chain_map = {(q.get("strike"), q.get("option_type")): q for q in chain}
     widths = list(s_cfg["wing_widths_pts"])
 
@@ -271,7 +366,6 @@ def select_condor_for_sleeve(snapshot: dict, now: datetime, cfg: dict, sleeve_id
             dist_ok = (q["strike"] <= spot - min_dist) if ot == "PE" else (q["strike"] >= spot + min_dist)
             if not dist_ok:
                 continue
-            # Prefer shorts that actually have >=1 wing in the observed feed (fixes old [:4] truncation bug)
             has_wing = any(
                 ((q["strike"] - w, "PE") if ot == "PE" else (q["strike"] + w, "CE")) in chain_map
                 for w in widths
@@ -355,6 +449,7 @@ def select_condor_for_sleeve(snapshot: dict, now: datetime, cfg: dict, sleeve_id
                     fail("INSUFFICIENT_CREDIT_AFTER_COSTS")
                     continue
                 tgt_net, stp_net = _net_exit_thresholds(credit, costs, s_cfg)
+                ract_net, rlock_net = _ratchet_thresholds(credit, costs, s_cfg)
                 candidates.append({
                     "sleeve_id": sid,
                     "holding_mode": s_cfg.get("holding_mode", "INTRADAY"),
@@ -365,6 +460,10 @@ def select_condor_for_sleeve(snapshot: dict, now: datetime, cfg: dict, sleeve_id
                     "entry_est_friction_inr": costs,
                     "target_net_pnl_inr": tgt_net,
                     "stop_net_pnl_inr": stp_net,
+                    "ratchet_activation_net_pnl_inr": ract_net,
+                    "ratchet_lock_net_pnl_inr": rlock_net,
+                    "max_short_abs_delta_exit": s_cfg.get("max_short_abs_delta_exit"),
+                    "vrp_meta": vrp_meta,
                     "risk_reserve_inr": max(risk["final_package_max_loss_after_friction_inr"], risk["buy_first_incomplete_leg_exposure_inr"]),
                     "greeks_per_unit": greeks,
                     "width_pts": width,
@@ -397,7 +496,6 @@ def select_condor(snapshot: dict, now: datetime, cfg: dict) -> dict:
     for sid in order:
         if sid in sleeves_cfg:
             sleeve_results[sid] = select_condor_for_sleeve(snapshot, now, cfg, sid)
-    # Pick primary display sleeve: READY_PAPER first, else one with matching expiry, else second
     primary = next((r for r in sleeve_results.values() if r.get("candidate")), None)
     if primary is None:
         primary = next((r for r in sleeve_results.values() if r.get("expiry")), None) or next(iter(sleeve_results.values()))
@@ -413,6 +511,7 @@ def select_condor(snapshot: dict, now: datetime, cfg: dict) -> dict:
         "candidates_checked": total_checked,
         "gates": primary.get("gates", []),
         "reject_counts": merged_rejects,
+        "vrp_meta": primary.get("vrp_meta"),
         "telemetry": snapshot.get("telemetry") or {},
         "ml": snapshot.get("ml", {}),
         "primary_sleeve": primary.get("sleeve_id"),
