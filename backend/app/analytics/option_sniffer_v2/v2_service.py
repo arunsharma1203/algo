@@ -81,6 +81,14 @@ _REPO_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
 )
 
+# Open paper positions are marked once per completed 1-minute bar (`V2UnifiedEventEngine`).
+# Comparing wall-clock poll time against tick-level `max_exit_quote_age_ms` (5s) causes false
+# `Stale` badges for ~55s of every minute even when bar-close quotes are 0ms fresh.
+# Use 1 full bar cadence (60s) + poll/commit grace (15s) while keeping `is_unpriced_exposure`
+# and tick-level `max_exit_quote_age_ms` strictly fail-closed.
+_BAR_MARK_CADENCE_MS: int = 60_000
+_BAR_MARK_POLL_GRACE_MS: int = 15_000
+
 _PROTECTED_FILES: Tuple[str, ...] = (
     "backend/app/analytics/option_sniffer_advance_s205/SHADOW_PREREGISTRATION.json",
     "backend/app/analytics/option_sniffer_advance_s205/s205_meta_weights.json",
@@ -1923,6 +1931,8 @@ class OptionSnifferV2Service:
             fills_rep_by_pkg.setdefault(f["package_id"], []).append(f)
 
         now_ms = int(time.time() * 1000)
+        max_exit_age_ms = int(self.config["quote_hygiene"]["max_exit_quote_age_ms"])
+        max_bar_mark_age_ms = _BAR_MARK_CADENCE_MS + max(_BAR_MARK_POLL_GRACE_MS, max_exit_age_ms)
         fwd_open: List[Dict[str, Any]] = []
         fwd_closed: List[Dict[str, Any]] = []
         for p in fwd_pkgs:
@@ -1942,10 +1952,7 @@ class OptionSnifferV2Service:
                 last_rel_ms = p.get("last_reliable_mark_ts_ms")
                 mark_age = max(0, now_ms - int(last_rel_ms)) if last_rel_ms else None
                 is_unpriced = bool(p.get("is_unpriced_exposure"))
-                is_stale = is_unpriced or (
-                    mark_age is not None
-                    and mark_age > int(self.config["quote_hygiene"]["max_exit_quote_age_ms"])
-                )
+                is_stale = is_unpriced or mark_age is None or mark_age > max_bar_mark_age_ms
                 stress_est = (
                     -abs(float(p.get("structural_max_loss_inr") or 0.0))
                     if is_unpriced
@@ -1956,6 +1963,7 @@ class OptionSnifferV2Service:
                         **enriched,
                         "unpriced_age_ms": age_unpriced,
                         "mark_age_ms": mark_age,
+                        "bar_mark_staleness_threshold_ms": max_bar_mark_age_ms,
                         "fresh_executable_mark_inr": None if is_stale else p.get("last_mark_net_pnl_inr"),
                         "fresh_mark_ts_ms": None if is_stale else p.get("last_mark_ts_ms"),
                         "is_stale_mark": is_stale,

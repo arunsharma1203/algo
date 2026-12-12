@@ -2108,6 +2108,156 @@ class TestV2UpgradesAndIsolatedLiveLayer(unittest.TestCase):
         finally:
             store_on.close()
 
+    def test_28_open_position_bar_mark_cadence_vs_true_staleness(self) -> None:
+        """
+        Verify get_positions() distinguishes normal 1m bar-mark cadence (up to 75s = 60s bar + 15s grace)
+        from missed-bar freezes (>75s), true unpriced bar quotes (is_unpriced_exposure=1), and missing
+        last_reliable_mark_ts_ms while keeping preregistered max_exit_quote_age_ms=5000 intact.
+        """
+        import sqlite3
+        from unittest.mock import patch
+
+        store = V2LedgerStore(self.v2_db, auto_create=True)
+        svc = None
+        try:
+            sim = V2PaperSimulator(self.cfg, self.cfg_hash, store, run_mode="FORWARD_PAPER")
+            t_open = 1796968800000  # 2026-12-11 11:30:00 IST
+            open_res = sim.open_book_b_paid_long(
+                signal_id="sig_bar_cadence_28",
+                candidate_variant="V2_FROZEN_COMBINED",
+                session_date="2026-12-11",
+                bar_ts="2026-12-11 11:29:00",
+                decision_ts_ms=t_open,
+                contract={
+                    "instrument_key": "NSE_FO|52796",
+                    "trading_symbol": "NIFTY 25700 CE 15 DEC 26",
+                    "expiry": "2026-12-15",
+                    "strike": 25700.0,
+                    "option_type": "CE",
+                    "lot_size": 65,
+                },
+                quote={
+                    "instrument_key": "NSE_FO|52796",
+                    "bid": 140.0,
+                    "ask": 140.5,
+                    "raw_bid": 140.0,
+                    "raw_ask": 140.5,
+                    "l1_book_timestamp_ms": t_open - 100,
+                    "depth_timestamp_ms": t_open - 100,
+                    "depth_observed_on_tick": True,
+                    "l1_observed_on_tick": True,
+                    "source_ts_proven": True,
+                    "book_provenance": "OBSERVED_V3_L5",
+                    "depth_levels": [{"bid_p": 140.0, "bid_q": 650, "ask_p": 140.5, "ask_q": 650}],
+                },
+                spot_price=25666.15,
+                basis_meta={"variant": "V2_FROZEN_COMBINED"},
+                used_single_otm_fallback=False,
+            )
+            self.assertTrue(open_res["ok"], f"Expected open_book_b_paid_long to succeed: {open_res}")
+
+            # 1. Clean 1m bar mark at t_mark = t_open + 60_000 with fresh L5 quotes (0ms age)
+            t_mark = t_open + 60_000
+            sim.mark_open_packages(
+                quote_by_ikey={
+                    "NSE_FO|52796": {
+                        "instrument_key": "NSE_FO|52796",
+                        "bid": 145.0,
+                        "ask": 145.5,
+                        "raw_bid": 145.0,
+                        "raw_ask": 145.5,
+                        "l1_book_timestamp_ms": t_mark - 200,
+                        "depth_timestamp_ms": t_mark - 200,
+                        "depth_observed_on_tick": True,
+                        "l1_observed_on_tick": True,
+                        "source_ts_proven": True,
+                        "book_provenance": "OBSERVED_V3_L5",
+                        "depth_levels": [{"bid_p": 145.0, "bid_q": 650, "ask_p": 145.5, "ask_q": 650}],
+                    }
+                },
+                session_date="2026-12-11",
+                bar_ts="2026-12-11 11:30:00",
+                now_ms=t_mark,
+            )
+
+            svc = get_option_sniffer_v2_service(self.v2_db)
+            self.assertEqual(int(svc.config["quote_hygiene"]["max_exit_quote_age_ms"]), 5000)
+
+            # 2. Inter-bar healthy poll (+43,576 ms -> must NOT report false Stale)
+            with patch("app.analytics.option_sniffer_v2.v2_service.time.time", return_value=(t_mark + 43_576) / 1000.0):
+                pos = svc.get_positions()
+            self.assertEqual(len(pos["forward_open_positions"]), 1)
+            open_p = pos["forward_open_positions"][0]
+            self.assertEqual(int(open_p["is_unpriced_exposure"]), 0)
+            self.assertFalse(open_p["is_stale_mark"])
+            self.assertEqual(open_p["fresh_executable_mark_inr"], open_p["last_mark_net_pnl_inr"])
+            self.assertEqual(open_p["fresh_mark_ts_ms"], t_mark)
+            self.assertEqual(open_p["bar_mark_staleness_threshold_ms"], 75_000)
+
+            # 3. Exact upper boundary (+75,000 ms)
+            with patch("app.analytics.option_sniffer_v2.v2_service.time.time", return_value=(t_mark + 75_000) / 1000.0):
+                pos_edge = svc.get_positions()
+            edge_p = pos_edge["forward_open_positions"][0]
+            self.assertFalse(edge_p["is_stale_mark"])
+            self.assertIsNotNone(edge_p["fresh_executable_mark_inr"])
+
+            # 4. Missed-bar freeze (+75,001 ms -> fails closed)
+            with patch("app.analytics.option_sniffer_v2.v2_service.time.time", return_value=(t_mark + 75_001) / 1000.0):
+                pos_missed = svc.get_positions()
+            missed_p = pos_missed["forward_open_positions"][0]
+            self.assertTrue(missed_p["is_stale_mark"])
+            self.assertIsNone(missed_p["fresh_executable_mark_inr"])
+            self.assertIsNone(missed_p["fresh_mark_ts_ms"])
+
+            # 5. True unpriced bar quote (quote age 15_000ms > 5_000ms), polled just 1_000ms after bar mark
+            t_unpriced = t_mark + 60_000
+            sim.mark_open_packages(
+                quote_by_ikey={
+                    "NSE_FO|52796": {
+                        "instrument_key": "NSE_FO|52796",
+                        "bid": 150.0,
+                        "ask": 150.5,
+                        "raw_bid": 150.0,
+                        "raw_ask": 150.5,
+                        "l1_book_timestamp_ms": t_unpriced - 15_000,
+                        "depth_timestamp_ms": t_unpriced - 15_000,
+                        "depth_observed_on_tick": True,
+                        "l1_observed_on_tick": True,
+                        "source_ts_proven": True,
+                        "book_provenance": "OBSERVED_V3_L5",
+                        "depth_levels": [{"bid_p": 150.0, "bid_q": 650, "ask_p": 150.5, "ask_q": 650}],
+                    }
+                },
+                session_date="2026-12-11",
+                bar_ts="2026-12-11 11:31:00",
+                now_ms=t_unpriced,
+            )
+            with patch("app.analytics.option_sniffer_v2.v2_service.time.time", return_value=(t_unpriced + 1_000) / 1000.0):
+                pos_unp = svc.get_positions()
+            unp_p = pos_unp["forward_open_positions"][0]
+            self.assertEqual(int(unp_p["is_unpriced_exposure"]), 1)
+            self.assertTrue(unp_p["is_stale_mark"])
+            self.assertIsNone(unp_p["fresh_executable_mark_inr"])
+            self.assertLess(unp_p["conservative_stress_estimate_inr"], -5000.0)
+
+            # 6. Missing last_reliable_mark_ts_ms with is_unpriced_exposure=0 must still fail closed
+            with sqlite3.connect(self.v2_db) as raw_conn:
+                raw_conn.execute(
+                    "UPDATE osv2_packages SET is_unpriced_exposure = 0, last_reliable_mark_ts_ms = NULL WHERE package_id = ?",
+                    (open_res["package_id"],),
+                )
+                raw_conn.commit()
+            with patch("app.analytics.option_sniffer_v2.v2_service.time.time", return_value=(t_unpriced + 1_000) / 1000.0):
+                pos_null = svc.get_positions()
+            null_p = pos_null["forward_open_positions"][0]
+            self.assertIsNone(null_p["mark_age_ms"])
+            self.assertTrue(null_p["is_stale_mark"])
+            self.assertIsNone(null_p["fresh_executable_mark_inr"])
+        finally:
+            if svc is not None:
+                svc.store.close()
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
