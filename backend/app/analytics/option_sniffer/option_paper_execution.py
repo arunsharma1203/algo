@@ -10,6 +10,8 @@ Strictly Paper-Only:
 """
 
 import logging
+import math
+import threading
 import uuid
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
@@ -67,6 +69,19 @@ from app.analytics.option_sniffer.option_constants import (
     HOUSE_MONEY_UNIFIED_FLOOR_PCT,
     HOUSE_MONEY_MAX_NOTIONAL_INR,
     POST_HARVEST_MIN_MFE_PCT,
+    ENABLE_KER_MOMENTUM_DECAY_EXIT,
+    KER_MOMENTUM_DECAY_THRESHOLD,
+    KER_MOMENTUM_DECAY_CONSEC_BARS,
+    KER_MOMENTUM_DECAY_MIN_HOLD_MINUTES,
+    KER_MOMENTUM_DECAY_MAX_PNL_PCT,
+    KER_MOMENTUM_DECAY_MAX_MFE_PCT,
+    ENABLE_FUTURES_VWAP_FLIP_EXIT,
+    FUTURES_VWAP_FLIP_BUFFER_PTS_NIFTY,
+    FUTURES_VWAP_FLIP_BUFFER_PTS_BANKNIFTY,
+    FUTURES_VWAP_FLIP_CONSEC_BARS,
+    FUTURES_VWAP_FLIP_MIN_HOLD_SECONDS,
+    FUTURES_VWAP_FLIP_MAX_PNL_PCT,
+    FUTURES_VWAP_MAX_QUOTE_AGE_MS,
 )
 from app.analytics.option_sniffer.option_db import OptionDB
 from app.analytics.telegram_notifier import send_telegram_message
@@ -76,6 +91,47 @@ logger = logging.getLogger(__name__)
 
 class OptionPaperExecution:
     """Manages paper-trade execution lifecycle and continuous position surveillance."""
+
+    _EXIT_CONFIRM_LOCK = threading.Lock()
+    _EXIT_CONFIRM_STATE: Dict[str, Dict[str, Any]] = {}
+
+    @classmethod
+    def reset_exit_confirm_state(cls, trade_id: Optional[str] = None) -> None:
+        """Clears bar-deduped exit confirmation counters for one trade or all trades."""
+        with cls._EXIT_CONFIRM_LOCK:
+            if trade_id is None:
+                cls._EXIT_CONFIRM_STATE.clear()
+            else:
+                cls._EXIT_CONFIRM_STATE.pop(str(trade_id), None)
+
+    @classmethod
+    def _advance_bar_confirm(
+        cls,
+        trade_id: str,
+        bar_key: str,
+        count_key: str,
+        bar_ts: str,
+        triggered: bool,
+    ) -> int:
+        """
+        Advances a consecutive-completed-bar exit confirmation counter strictly once per
+        unique `bar_ts`. Repeated 5s sweeps inside the same 1m bar return the current
+        count without double-counting.
+        """
+        with cls._EXIT_CONFIRM_LOCK:
+            st = cls._EXIT_CONFIRM_STATE.setdefault(
+                str(trade_id),
+                {
+                    "ker_last_bar_ts": None,
+                    "ker_consec": 0,
+                    "fvwap_last_bar_ts": None,
+                    "fvwap_consec": 0,
+                },
+            )
+            if st.get(bar_key) != bar_ts:
+                st[bar_key] = bar_ts
+                st[count_key] = (int(st.get(count_key) or 0) + 1) if triggered else 0
+            return int(st.get(count_key) or 0)
 
     @classmethod
     def calculate_dynamic_sl_and_target(
@@ -323,7 +379,8 @@ class OptionPaperExecution:
         now_dt: datetime,
         underlying_quotes_map: Optional[Dict[str, Any]] = None,
         enforce_cutoff: bool = False,
-        is_aggregate_halt: bool = False
+        is_aggregate_halt: bool = False,
+        position_context_map: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Optional[str]:
         """
         Evaluates rule-based exit criteria for an active paper trade:
@@ -457,6 +514,64 @@ class OptionPaperExecution:
                             if entry_spot > 0 and curr_spot >= (entry_spot + min_pts):
                                 return "STRUCTURE_INVALIDATION_BULL"
 
+        # 4B. Real-Volume Futures-VWAP 2-Bar Confirmed Flip Exit (fail-closed on missing/stale futures)
+        trade_id_key = str(trade.get("trade_id") or "")
+        u_sym_ctx = (trade.get("underlying") or "NIFTY").upper().strip()
+        pos_ctx = position_context_map.get(u_sym_ctx) if isinstance(position_context_map, dict) else None
+        ctx_bar_ts = str((pos_ctx or {}).get("bar_ts") or "").strip()
+
+        if not exit_reason and ENABLE_FUTURES_VWAP_FLIP_EXIT and isinstance(pos_ctx, dict) and ctx_bar_ts and trade_id_key:
+            fut_ltp = pos_ctx.get("fut_ltp")
+            fut_vwap = pos_ctx.get("fut_atp_vwap")
+            fut_age_ms = pos_ctx.get("fut_quote_age_ms")
+            if (
+                fut_ltp is not None
+                and fut_vwap is not None
+                and fut_age_ms is not None
+                and math.isfinite(float(fut_ltp))
+                and math.isfinite(float(fut_vwap))
+                and math.isfinite(float(fut_age_ms))
+                and float(fut_ltp) > 0.0
+                and float(fut_vwap) > 0.0
+                and abs(float(fut_vwap) - float(fut_ltp)) > 0.01
+                and 0.0 <= float(fut_age_ms) <= float(FUTURES_VWAP_MAX_QUOTE_AGE_MS)
+            ):
+                buf_pts = (
+                    FUTURES_VWAP_FLIP_BUFFER_PTS_BANKNIFTY
+                    if "BANK" in u_sym_ctx
+                    else FUTURES_VWAP_FLIP_BUFFER_PTS_NIFTY
+                )
+                opt_t = str(trade.get("option_type") or "").upper().strip()
+                flipped = (
+                    (opt_t == "CE" and float(fut_ltp) < float(fut_vwap) - buf_pts)
+                    or (opt_t == "PE" and float(fut_ltp) > float(fut_vwap) + buf_pts)
+                )
+                consec_vwap = cls._advance_bar_confirm(
+                    trade_id_key, "fvwap_last_bar_ts", "fvwap_consec", ctx_bar_ts, bool(flipped)
+                )
+                if (
+                    duration_sec >= FUTURES_VWAP_FLIP_MIN_HOLD_SECONDS
+                    and current_pnl_pct <= FUTURES_VWAP_FLIP_MAX_PNL_PCT
+                    and consec_vwap >= FUTURES_VWAP_FLIP_CONSEC_BARS
+                ):
+                    return "FUTURES_VWAP_FLIP_EXIT"
+
+        # 4C. Completed-Bar KER Momentum Decay Exit (protected against healthy pullbacks on winners)
+        if not exit_reason and ENABLE_KER_MOMENTUM_DECAY_EXIT and isinstance(pos_ctx, dict) and ctx_bar_ts and trade_id_key:
+            ker_val = pos_ctx.get("ker20")
+            if ker_val is not None and math.isfinite(float(ker_val)) and 0.0 <= float(ker_val) <= 1.0:
+                ker_decayed = float(ker_val) < KER_MOMENTUM_DECAY_THRESHOLD
+                consec_ker = cls._advance_bar_confirm(
+                    trade_id_key, "ker_last_bar_ts", "ker_consec", ctx_bar_ts, bool(ker_decayed)
+                )
+                if (
+                    duration_min >= KER_MOMENTUM_DECAY_MIN_HOLD_MINUTES
+                    and current_pnl_pct <= KER_MOMENTUM_DECAY_MAX_PNL_PCT
+                    and mfe_pct < KER_MOMENTUM_DECAY_MAX_MFE_PCT
+                    and consec_ker >= KER_MOMENTUM_DECAY_CONSEC_BARS
+                ):
+                    return "KER_MOMENTUM_DECAY_EXIT"
+
         # 5. Theta Stagnation Stop (Apex Quant Velocity Protection + H3_22M Near-Miss Round-Trip Shield + Half-Risk Cap)
         if not exit_reason and ENABLE_APEX_QUANT_ENGINE:
             if (
@@ -573,7 +688,8 @@ class OptionPaperExecution:
         live_quotes_map: Dict[str, Dict[str, Any]],
         underlying_quotes_map: Optional[Dict[str, Dict[str, Any]]] = None,
         as_of_time: Optional[datetime] = None,
-        enforce_cutoff: bool = False
+        enforce_cutoff: bool = False,
+        position_context_map: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Monitors open paper positions against incoming live order book quotes.
@@ -637,7 +753,8 @@ class OptionPaperExecution:
                 now_dt=now_dt,
                 underlying_quotes_map=underlying_quotes_map,
                 enforce_cutoff=(enforce_cutoff or as_of_time is not None),
-                is_aggregate_halt=is_aggregate_halt
+                is_aggregate_halt=is_aggregate_halt,
+                position_context_map=position_context_map,
             )
 
             if exit_reason:
@@ -776,8 +893,16 @@ class OptionPaperExecution:
 
         success = OptionDB.close_paper_trade(trade_id, close_data)
         if success:
+            cls.reset_exit_confirm_state(trade_id)
             if (
-                exit_reason in ("STOP_LOSS_HIT", "STRUCTURE_INVALIDATION_BEAR", "STRUCTURE_INVALIDATION_BULL", "STAGNATION_TIME_STOP")
+                exit_reason in (
+                    "STOP_LOSS_HIT",
+                    "STRUCTURE_INVALIDATION_BEAR",
+                    "STRUCTURE_INVALIDATION_BULL",
+                    "FUTURES_VWAP_FLIP_EXIT",
+                    "KER_MOMENTUM_DECAY_EXIT",
+                    "STAGNATION_TIME_STOP",
+                )
                 or (exit_reason == "TIME_DECAY_EXPIRY" and net_pnl < 0)
             ):
                 try:

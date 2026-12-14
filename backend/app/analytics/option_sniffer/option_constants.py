@@ -540,3 +540,21 @@ REGIME_GATE_ENABLED: bool = True  # Enforces continuous Wilder ADX, Kaufman ER, 
 PEAK_TO_TROUGH_MAX_DRAWDOWN_INR: float = 3500.0  # Persistent session circuit breaker ceiling on peak-to-trough giveback
 MAX_CONCURRENT_OPEN_TRADES_CAP: int = 2  # Hard institutional concurrency limit
 
+# Position Manager Causal Exit Upgrades (KER Momentum Decay + Real-Volume Futures-VWAP 2-Bar Flip)
+ENABLE_KER_MOMENTUM_DECAY_EXIT: bool = True
+KER_MOMENTUM_DECAY_THRESHOLD: float = 0.20
+KER_MOMENTUM_DECAY_CONSEC_BARS: int = 2
+KER_MOMENTUM_DECAY_MIN_HOLD_MINUTES: float = 6.0
+KER_MOMENTUM_DECAY_MAX_PNL_PCT: float = -4.0
+KER_MOMENTUM_DECAY_MAX_MFE_PCT: float = 10.0
+
+ENABLE_FUTURES_VWAP_FLIP_EXIT: bool = True
+FUTURES_VWAP_FLIP_BUFFER_PTS_NIFTY: float = 10.0
+FUTURES_VWAP_FLIP_BUFFER_PTS_BANKNIFTY: float = 25.0
+FUTURES_VWAP_FLIP_CONSEC_BARS: int = 2
+FUTURES_VWAP_FLIP_MIN_HOLD_SECONDS: int = 180
+FUTURES_VWAP_FLIP_MAX_PNL_PCT: float = -4.0
+FUTURES_VWAP_MAX_QUOTE_AGE_MS: int = 15_000
+
+ENABLE_REAL_L5_SHADOW_ML: bool = True
+

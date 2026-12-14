@@ -1,0 +1,90 @@
+{
+  "model_version": "v2.0-real-l5-shadow-logreg",
+  "role": "SHADOW_TELEMETRY_ONLY",
+  "horizon_bars_1m": 15,
+  "created_at": "2026-12-14T17:32:50.513605",
+  "feature_names": [
+    "is_call",
+    "ker20",
+    "adx14",
+    "atrr",
+    "fut_vwap_dist_pts",
+    "real_basis_pts",
+    "l5_obi",
+    "spread_pct",
+    "iv",
+    "abs_delta",
+    "dte_days"
+  ],
+  "scaler_mean": [
+    0.490579,
+    0.227025,
+    24.41989,
+    0.983765,
+    3.958997,
+    57.295205,
+    -0.001145,
+    0.248199,
+    16.63216,
+    0.48701,
+    4.596243
+  ],
+  "scaler_std": [
+    0.499911,
+    0.163581,
+    9.75389,
+    0.187401,
+    82.227294,
+    52.669613,
+    0.258315,
+    0.067868,
+    3.977532,
+    0.117586,
+    2.369106
+  ],
+  "weights": [
+    -0.047489,
+    -0.026103,
+    0.047212,
+    -0.00789,
+    0.014069,
+    0.048085,
+    -0.010731,
+    0.003004,
+    -0.039359,
+    -0.128184,
+    0.04477
+  ],
+  "bias": -0.283215,
+  "platt_a": 0.974028,
+  "platt_b": -0.059986,
+  "train_avg_win_inr": 803.11,
+  "train_avg_loss_inr": -864.86,
+  "split_summary": {
+    "scheme": "DOUBLE_EMBARGO_EXPIRY_AND_SESSION_DATE",
+    "train_end_expiry": "2026-12-01",
+    "val_end_expiry": "2026-12-08",
+    "expiries": [
+      "2026-11-17",
+      "2026-11-23",
+      "2026-12-01",
+      "2026-12-08",
+      "2026-12-15",
+      "2026-12-22"
+    ],
+    "n_total": 101034,
+    "n_train": 52809,
+    "n_val": 7240,
+    "n_holdout": 23395,
+    "train_win_rate": 0.4302,
+    "val_win_rate": 0.4297,
+    "holdout_win_rate": 0.4155
+  },
+  "oos_metrics": {
+    "holdout_roc_auc": 0.5449,
+    "holdout_brier_score": 0.24162,
+    "holdout_base_rate": 0.4155,
+    "holdout_n": 23395
+  },
+  "sha256": "fe39916a6ea5579c8913bb7c03a67dba281469c9f0e9be5a776a4d69144015de"
+}

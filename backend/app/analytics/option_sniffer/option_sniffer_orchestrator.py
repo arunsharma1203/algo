@@ -15,7 +15,7 @@ import hashlib
 import logging
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional
 
 from app.analytics.option_sniffer.option_contract_discovery import OptionContractDiscovery
@@ -24,6 +24,12 @@ from app.analytics.option_sniffer.option_signal_engine import OptionSignalEngine
 from app.analytics.option_sniffer.option_paper_execution import OptionPaperExecution
 from app.analytics.option_sniffer.option_alpha_model import OptionAlphaModel
 from app.analytics.option_sniffer.option_db import OptionDB
+from app.analytics.option_sniffer.option_real_l5_ml import (
+    compute_adx_series_causal,
+    compute_atrr_series_causal,
+    compute_ker20_from_closes,
+    get_real_l5_shadow_predictor,
+)
 from app.analytics.option_sniffer.option_constants import (
     TARGET_GAIN_PCT,
     STOP_LOSS_PCT,
@@ -40,6 +46,7 @@ from app.analytics.option_sniffer.option_constants import (
     CRBI_BREAKOUT_VOLUME_MIN_RATIO,
     CRBI_RELAXED_MODEL_PROB,
     CRBI_RELAXED_KAUFMAN_ER,
+    ENABLE_REAL_L5_SHADOW_ML,
     calculate_option_trade_costs,
     is_option_trading_window,
     to_ist_naive,
@@ -232,10 +239,12 @@ class OptionSnifferOrchestrator:
                 u: self.stream_manager.get_underlying_quote(u)
                 for u in ("NIFTY", "BANKNIFTY")
             }
+            position_ctx = self._build_position_context_map(now_dt)
             closed_trades = OptionPaperExecution.update_open_trades(
                 live_quotes,
                 underlying_quotes_map=underlying_quotes,
-                as_of_time=now_dt
+                as_of_time=now_dt,
+                position_context_map=position_ctx,
             )
 
             # 2. Dynamic ATM Shift Check (Refresh candidate universe if spot moved >= 2 strikes immediately, or >= 1 strike after 30 mins)
@@ -443,6 +452,29 @@ class OptionSnifferOrchestrator:
                             )
                         ):
                             top_evaluated_candidate = cand_summary
+
+                    if res.get("status") in ("QUALIFIED", "ACTIVE") and ENABLE_REAL_L5_SHADOW_ML:
+                        try:
+                            u_upper_s = str(u_sym or "NIFTY").upper().strip()
+                            u_ctx_s = position_ctx.get(u_upper_s) or {}
+                            fut_q_s = (
+                                self.stream_manager.get_futures_quote(u_upper_s)
+                                if hasattr(self.stream_manager, "get_futures_quote")
+                                else None
+                            )
+                            get_real_l5_shadow_predictor().log_shadow_prediction(
+                                contract=contract,
+                                quote=quote,
+                                underlying_quote=u_quote,
+                                futures_quote=fut_q_s,
+                                ker20=u_ctx_s.get("ker20"),
+                                adx14=u_ctx_s.get("adx14"),
+                                atrr=u_ctx_s.get("atrr"),
+                                direction=str(res.get("direction") or "NO_TRADE"),
+                                now_dt=now_dt,
+                            )
+                        except Exception as sh_err:
+                            logger.debug(f"[OptionSnifferOrchestrator] Shadow ML log note: {sh_err}")
 
                     if res.get("status") == "QUALIFIED":
                         qualified_signals.append(res)
@@ -878,6 +910,99 @@ class OptionSnifferOrchestrator:
             "closed_trades": OptionDB.get_closed_paper_trades(limit=50),
             "pnl_summary": pnl_summary,
         }
+
+    def _build_position_context_map(self, now_dt: datetime) -> Dict[str, Dict[str, Any]]:
+        """
+        Builds strictly completed-bar causal telemetry (`bar_ts`, `ker20`, `adx14`, `atrr`)
+        plus fresh front-month Futures ATP/VWAP state per underlying without leaking the
+        currently forming 1-minute bar.
+        """
+        ctx_map: Dict[str, Dict[str, Any]] = {}
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        now_aware = now_dt if now_dt.tzinfo is not None else now_dt.replace(tzinfo=ist_tz)
+        now_ms = int(now_aware.timestamp() * 1000)
+        for u_sym in ("NIFTY", "BANKNIFTY"):
+            bar_ts: Optional[str] = None
+            ker20: Optional[float] = None
+            adx14: Optional[float] = None
+            atrr: Optional[float] = None
+            try:
+                u_df = (
+                    self.stream_manager.get_underlying_history_df(u_sym)
+                    if hasattr(self.stream_manager, "get_underlying_history_df")
+                    else None
+                )
+                if u_df is not None and len(u_df) > 0:
+                    completed_h: List[float] = []
+                    completed_l: List[float] = []
+                    completed_c: List[float] = []
+                    last_ts: Optional[str] = None
+                    for _, row in u_df.iterrows():
+                        raw_ts = str(row.get("timestamp") or row.get("date") or "")[:19].replace("T", " ")
+                        if len(raw_ts) < 16:
+                            continue
+                        try:
+                            bar_open_dt = datetime.strptime(raw_ts[:19], "%Y-%m-%d %H:%M:%S")
+                        except ValueError:
+                            try:
+                                bar_open_dt = datetime.strptime(raw_ts[:16], "%Y-%m-%d %H:%M")
+                            except ValueError:
+                                continue
+                        if bar_open_dt + timedelta(minutes=1) > now_dt:
+                            continue
+                        h_v = float(row.get("high") or 0.0)
+                        l_v = float(row.get("low") or 0.0)
+                        c_v = float(row.get("close") or 0.0)
+                        if c_v <= 0.0 or h_v <= 0.0 or l_v <= 0.0:
+                            continue
+                        completed_h.append(h_v)
+                        completed_l.append(l_v)
+                        completed_c.append(c_v)
+                        last_ts = raw_ts
+                    if completed_c:
+                        bar_ts = last_ts
+                        ker20 = compute_ker20_from_closes(completed_c, period=20)
+                        if len(completed_c) >= 28:
+                            adx_s = compute_adx_series_causal(completed_h, completed_l, completed_c)
+                            adx14 = float(adx_s[-1]) if adx_s[-1] > 0.0 else None
+                        if len(completed_c) >= 21:
+                            atrr_s = compute_atrr_series_causal(completed_h, completed_l, completed_c)
+                            atrr = float(atrr_s[-1])
+            except Exception as ctx_err:
+                logger.debug(f"[OptionSnifferOrchestrator] Position context bar note for {u_sym}: {ctx_err}")
+
+            fut_ltp: Optional[float] = None
+            fut_vwap: Optional[float] = None
+            fut_age_ms: Optional[float] = None
+            try:
+                fut_q = (
+                    self.stream_manager.get_futures_quote(u_sym)
+                    if hasattr(self.stream_manager, "get_futures_quote")
+                    else None
+                )
+                if isinstance(fut_q, dict):
+                    raw_fltp = fut_q.get("fut_ltp")
+                    raw_fvw = fut_q.get("fut_atp_vwap")
+                    fut_ltp = float(raw_fltp) if raw_fltp is not None else None
+                    fut_vwap = float(raw_fvw) if raw_fvw is not None else None
+                    ts_ms = fut_q.get("timestamp_ms")
+                    if ts_ms is not None:
+                        fut_age_ms = float(max(0, now_ms - int(ts_ms)))
+                    elif fut_q.get("quote_age_ms") is not None:
+                        fut_age_ms = float(max(0, int(fut_q["quote_age_ms"])))
+            except Exception as fut_err:
+                logger.debug(f"[OptionSnifferOrchestrator] Position context futures note for {u_sym}: {fut_err}")
+
+            ctx_map[u_sym] = {
+                "bar_ts": bar_ts,
+                "ker20": ker20,
+                "adx14": adx14,
+                "atrr": atrr,
+                "fut_ltp": fut_ltp,
+                "fut_atp_vwap": fut_vwap,
+                "fut_quote_age_ms": fut_age_ms,
+            }
+        return ctx_map
 
     def get_calibration_stats(self) -> Dict[str, Any]:
         """Model calibration and ablation statistics."""
