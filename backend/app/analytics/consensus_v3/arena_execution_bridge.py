@@ -31,7 +31,10 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.analytics.consensus_v3 import ENGINE_VERSION, PROTOCOL_ID, resolve_v3_db_path as get_db_path
-from app.analytics.consensus_v3.baseline_engine import resolve_fno_sector
+from app.analytics.consensus_v3.baseline_engine import (
+    exceeds_portfolio_correlation_cap,
+    resolve_fno_sector,
+)
 from app.analytics.consensus_v3.math_and_costs import (
     compute_nse_cnc_charges,
     compute_nse_mis_charges,
@@ -323,6 +326,9 @@ def _init_consensus_v3_schema_on_conn(conn: sqlite3.Connection) -> None:
         ("consensus_v3_positions", "margin_used_inr", "REAL"),
         ("consensus_v3_positions", "effective_leverage", "REAL NOT NULL DEFAULT 1.0"),
         ("consensus_v3_positions", "margin_source", "TEXT NOT NULL DEFAULT 'CASH_1X_EXACT'"),
+        ("consensus_v3_positions", "peak_price", "REAL"),
+        ("consensus_v3_positions", "initial_stop_loss_px", "REAL"),
+        ("consensus_v3_positions", "broker_gtt_id", "TEXT"),
         ("consensus_v3_risk_ledger", "halt_baseline_pnl_inr", "REAL NOT NULL DEFAULT 0.0"),
     ]
     for tbl_name, col_name, col_def in additive_cols:
@@ -349,6 +355,11 @@ class ConsensusArenaExecutionBridge:
     Stateful Funded-Cash Execution Engine + Isolated Human-Interlocked Upstox Live Bridge.
     Boots strictly DISARMED (`simulation_mode = True`) on every process start!
     """
+
+    BOOK1_MAX_PAIRWISE_CORR_60D = 0.55
+    BOOK1_WINNER_BE_TRIGGER_PCT = 20.0
+    BOOK1_WINNER_BE_FLOOR_PCT = 0.5
+    BOOK2_BE_LOCK_R_MULTIPLE = 1.0
 
     def __init__(
         self,
@@ -448,6 +459,170 @@ class ConsensusArenaExecutionBridge:
         prod = str(pos["product_type"] or "").upper().strip()
         book = str(pos["book"] or "").upper().strip()
         return prod == "MIS" or book == "BOOK2_INTRADAY_MIS_SNIFFER"
+
+    @staticmethod
+    def _causal_corr_as_of_date(today_s: str, as_of_date: str, ts: datetime) -> str:
+        """Bounded strictly by `as_of_date` and prior completed trading day when evaluated intraday (<15:35 IST)."""
+        cap_day = (ts - timedelta(days=1)).strftime("%Y-%m-%d") if ts.strftime("%H:%M") < "15:35" else today_s
+        ref = str(as_of_date or today_s)[:10]
+        return min(ref, cap_day)
+
+    @staticmethod
+    def _build_book1_gtt_payload(
+        instrument_key: str,
+        shares: int,
+        trigger_px: float,
+        gtt_order_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "type": "SINGLE",
+            "quantity": int(shares),
+            "product": "D",
+            "rules": [
+                {
+                    "strategy": "ENTRY",
+                    "trigger_type": "BELOW",
+                    "trigger_price": round_nse_eq_tick(trigger_px),
+                }
+            ],
+            "instrument_token": str(instrument_key).strip(),
+            "transaction_type": "SELL",
+        }
+        if gtt_order_id:
+            payload["gtt_order_id"] = str(gtt_order_id).strip()
+        return payload
+
+    def _get_upstox_http_ctx(self) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, str]]]:
+        try:
+            from app.analytics.option_sniffer.option_live_adapter import get_option_live_adapter
+            from app.data.upstox_provider import get_upstox_config, get_upstox_token
+
+            cfg = get_upstox_config()
+            tok = (cfg.get("algo_token") or "").strip() or get_upstox_token()
+            if not tok:
+                return None, None
+            proxy_url = get_option_live_adapter().get_proxy_url()
+            proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+            headers = {
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            }
+            return headers, proxies
+        except Exception:
+            return None, None
+
+    def _place_or_modify_book1_protective_gtt(
+        self,
+        conn: sqlite3.Connection,
+        position_id: str,
+        instrument_key: str,
+        shares: int,
+        trigger_px: float,
+        existing_gtt_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Places or tightens Upstox V3 server-side CNC protective GTT stop strictly for armed LIVE_UPSTOX positions."""
+        if (
+            self.simulation_mode
+            or not instrument_key
+            or not str(instrument_key).startswith("NSE_EQ|")
+            or int(shares) < 1
+            or float(trigger_px or 0.0) <= 0.0
+        ):
+            return existing_gtt_id
+
+        pos_chk = conn.execute(
+            "SELECT execution_env, product_type, status FROM consensus_v3_positions WHERE position_id = ?",
+            (position_id,),
+        ).fetchone()
+        if not pos_chk or pos_chk["execution_env"] != "LIVE_UPSTOX" or pos_chk["product_type"] != "CNC" or pos_chk["status"] != "OPEN":
+            return existing_gtt_id
+
+        headers, proxies = self._get_upstox_http_ctx()
+        if not headers:
+            return existing_gtt_id
+
+        try:
+            import requests
+            from app.data.upstox_provider import get_upstox_limiter
+
+            try:
+                get_upstox_limiter().acquire(timeout=1.0)
+            except Exception:
+                pass
+
+            if existing_gtt_id:
+                payload = self._build_book1_gtt_payload(instrument_key, shares, trigger_px, gtt_order_id=existing_gtt_id)
+                resp = requests.put(
+                    "https://api.upstox.com/v3/order/gtt/modify",
+                    headers=headers,
+                    json=payload,
+                    proxies=proxies,
+                    timeout=5.0,
+                )
+            else:
+                payload = self._build_book1_gtt_payload(instrument_key, shares, trigger_px)
+                resp = requests.post(
+                    "https://api.upstox.com/v3/order/gtt/place",
+                    headers=headers,
+                    json=payload,
+                    proxies=proxies,
+                    timeout=5.0,
+                )
+            if resp.status_code < 300:
+                data = (resp.json() if resp.content else {}) or {}
+                gdata = data.get("data") or {}
+                gid = str(gdata.get("gtt_order_id") or (gdata.get("gtt_order_ids") or [""])[0] or existing_gtt_id or "").strip() or None
+                if gid:
+                    conn.execute(
+                        "UPDATE consensus_v3_positions SET broker_gtt_id = ? WHERE position_id = ?",
+                        (gid, position_id),
+                    )
+                return gid
+            logger.warning("[ConsensusV3] Book-1 GTT place/modify non-2xx (%s) for %s: %s", resp.status_code, position_id, (resp.text or "")[:180])
+        except Exception as exc:
+            logger.warning("[ConsensusV3] Book-1 GTT place/modify error for %s: %s", position_id, exc)
+        return existing_gtt_id
+
+    def _cancel_book1_protective_gtt(self, conn: sqlite3.Connection, pos: sqlite3.Row) -> bool:
+        """
+        Cancels any active Upstox V3 server-side CNC GTT BEFORE routing a live SELL exit so we never double-sell.
+        Permitted even when disarmed (`simulation_mode=True`) for verified `LIVE_UPSTOX` exits!
+        """
+        gtt_id = (str(pos["broker_gtt_id"] or "").strip()) if "broker_gtt_id" in pos.keys() else ""
+        if not gtt_id or pos["execution_env"] != "LIVE_UPSTOX":
+            return True
+
+        headers, proxies = self._get_upstox_http_ctx()
+        if not headers:
+            return False
+
+        try:
+            import requests
+            from app.data.upstox_provider import get_upstox_limiter
+
+            try:
+                get_upstox_limiter().acquire(timeout=0.5)
+            except Exception:
+                pass
+            resp = requests.delete(
+                "https://api.upstox.com/v3/order/gtt/cancel",
+                headers=headers,
+                json={"gtt_order_id": gtt_id},
+                proxies=proxies,
+                timeout=5.0,
+            )
+            if resp.status_code < 300 or resp.status_code in (400, 404):
+                conn.execute(
+                    "UPDATE consensus_v3_positions SET broker_gtt_id = NULL WHERE position_id = ?",
+                    (pos["position_id"],),
+                )
+                return True
+            logger.warning("[ConsensusV3] Book-1 GTT cancel failed (%s) for %s: %s", resp.status_code, pos["position_id"], (resp.text or "")[:180])
+            return False
+        except Exception as exc:
+            logger.warning("[ConsensusV3] Book-1 GTT cancel error for %s: %s", pos["position_id"], exc)
+            return False
 
     def _record_intraday_circuit_breaker_loss_in_tx(
         self,
@@ -1060,6 +1235,12 @@ class ConsensusArenaExecutionBridge:
                     sec = str(leader.get("sector") or resolve_fno_sector(leader["symbol"]))
                     if sec != "DIVERSIFIED_FNO" and sector_counts.get(sec, 0) >= max_per_sector:
                         continue
+                    corr_as_of = self._causal_corr_as_of_date(today_s, as_of_date, ts)
+                    corr_hit, _, _ = exceeds_portfolio_correlation_cap(
+                        conn, sym, list(held_by_sym.keys()), corr_as_of, max_corr=self.BOOK1_MAX_PAIRWISE_CORR_60D
+                    )
+                    if corr_hit:
+                        continue
 
                     vol60 = max(18.0, min(65.0, float(leader.get("vol60_ann_pct") or 30.0)))
                     vol_mult = max(0.85, min(1.15, 30.0 / vol60))
@@ -1105,16 +1286,19 @@ class ConsensusArenaExecutionBridge:
                             position_id, session_id, order_id, book, product_type, ticker, symbol,
                             instrument_key, direction, shares, entry_price, invested_notional_inr,
                             margin_used_inr, effective_leverage, margin_source,
-                            stop_loss_px, scheduled_exit, status, execution_env, current_price,
+                            stop_loss_px, initial_stop_loss_px, peak_price, scheduled_exit, status, execution_env, current_price,
                             unrealized_pnl_inr, entry_time, details_json
-                        ) VALUES (?, ?, NULL, 'BOOK1_SWING_CNC_CORE', 'CNC', ?, ?, ?, 'BUY', ?, ?, ?, ?, 1.0, 'CASH_1X_EXACT', ?, '20D_SCHEDULED_REBALANCE', 'OPEN', ?, ?, 0.0, ?, ?)
+                        ) VALUES (?, ?, NULL, 'BOOK1_SWING_CNC_CORE', 'CNC', ?, ?, ?, 'BUY', ?, ?, ?, ?, 1.0, 'CASH_1X_EXACT', ?, ?, ?, '20D_SCHEDULED_REBALANCE', 'OPEN', ?, ?, 0.0, ?, ?)
                         """,
                         (
                             pid, sid, sym, leader["symbol"], leader.get("instrument_key", ""),
-                            sh, epx, notional, notional, disaster_sl, exec_env, epx, now_s, json.dumps(leader),
+                            sh, epx, notional, notional, disaster_sl, disaster_sl, epx, exec_env, epx, now_s, json.dumps(leader),
                         ),
                     )
-                    if exec_env == "LIVE_UPSTOX":
+                    if exec_env == "LIVE_UPSTOX" and not self.simulation_mode:
+                        self._place_or_modify_book1_protective_gtt(
+                            conn, pid, leader.get("instrument_key", ""), sh, disaster_sl
+                        )
                         conn.commit()
                     b1_alloc_cash -= notional
                     empty_slots -= 1
@@ -1182,16 +1366,25 @@ class ConsensusArenaExecutionBridge:
                         new_notional = round(float(pos["invested_notional_inr"]) + add_notional, 2)
                         new_avg_epx = round(new_notional / new_sh, 2)
                         new_sl = max(float(pos["stop_loss_px"]), round_nse_eq_tick(new_avg_epx * 0.86))
+                        new_peak_p = max(
+                            float(pos["peak_price"]) if ("peak_price" in pos.keys() and pos["peak_price"] is not None) else epx_old,
+                            cpx,
+                        )
                         new_unr = round((cpx - new_avg_epx) * new_sh, 2)
                         conn.execute(
                             """
                             UPDATE consensus_v3_positions
                             SET shares = ?, entry_price = ?, invested_notional_inr = ?, margin_used_inr = ?,
-                                stop_loss_px = ?, current_price = ?, unrealized_pnl_inr = ?
+                                stop_loss_px = ?, peak_price = ?, current_price = ?, unrealized_pnl_inr = ?
                             WHERE position_id = ?
                             """,
-                            (new_sh, new_avg_epx, new_notional, new_notional, new_sl, cpx, new_unr, pos["position_id"]),
+                            (new_sh, new_avg_epx, new_notional, new_notional, new_sl, round(new_peak_p, 2), cpx, new_unr, pos["position_id"]),
                         )
+                        if exec_env == "LIVE_UPSTOX" and not self.simulation_mode:
+                            cur_gtt = (str(pos["broker_gtt_id"] or "").strip()) if "broker_gtt_id" in pos.keys() else None
+                            self._place_or_modify_book1_protective_gtt(
+                                conn, pos["position_id"], pos["instrument_key"] or "", new_sh, new_sl, existing_gtt_id=cur_gtt or None
+                            )
                         b1_alloc_cash -= add_notional
                         pyramided_records.append({"position_id": pos["position_id"], "ticker": sym, "added_shares": add_sh, "fill_price": cpx, "added_notional_inr": add_notional})
 
@@ -2668,11 +2861,12 @@ class ConsensusArenaExecutionBridge:
                     continue
                 stamp = str(order.get("exchange_timestamp") or order.get("order_timestamp") or today + " 09:15:00")
                 details = json.dumps({"recovered_from_broker_order_id": oid, "entry_stop_policy": "BOOK1_14PCT_DISASTER", "broker_tag": tag})
+                rec_sl = round_nse_eq_tick(price * 0.86)
                 conn.execute(
                     """INSERT INTO consensus_v3_positions
-                    (position_id,session_id,book,product_type,ticker,symbol,instrument_key,direction,shares,entry_price,invested_notional_inr,stop_loss_px,status,execution_env,current_price,entry_time,details_json,margin_used_inr)
-                    VALUES (?,?,'BOOK1_SWING_CNC_CORE','CNC',?,?,?,'BUY',?,?,?,?,'OPEN','LIVE_UPSTOX',?,?,?,?)""",
-                    (pid, self.live_session_id, symbol + ".NS", symbol, key, qty, price, qty * price, round_nse_eq_tick(price * 0.86), price, stamp, details, qty * price),
+                    (position_id,session_id,book,product_type,ticker,symbol,instrument_key,direction,shares,entry_price,invested_notional_inr,stop_loss_px,initial_stop_loss_px,peak_price,status,execution_env,current_price,entry_time,details_json,margin_used_inr)
+                    VALUES (?,?,'BOOK1_SWING_CNC_CORE','CNC',?,?,?,'BUY',?,?,?,?,?,?, 'OPEN','LIVE_UPSTOX',?,?,?,?)""",
+                    (pid, self.live_session_id, symbol + ".NS", symbol, key, qty, price, qty * price, rec_sl, rec_sl, price, price, stamp, details, qty * price),
                 )
                 if status == "complete":
                     conn.execute("UPDATE consensus_v3_live_intents SET state='FILLED' WHERE broker_order_id=?", (oid,))
@@ -3418,6 +3612,12 @@ class ConsensusArenaExecutionBridge:
                     sec = str(leader.get("sector") or resolve_fno_sector(leader["symbol"]))
                     if sec != "DIVERSIFIED_FNO" and sector_counts.get(sec, 0) >= max_per_sector:
                         continue
+                    corr_as_of = self._causal_corr_as_of_date(today_s, as_of_date, ts)
+                    corr_hit, _, _ = exceeds_portfolio_correlation_cap(
+                        conn, sym, list(held_tickers), corr_as_of, max_corr=self.BOOK1_MAX_PAIRWISE_CORR_60D
+                    )
+                    if corr_hit:
+                        continue
 
                     vol60 = max(18.0, min(65.0, float(leader.get("vol60_ann_pct") or 30.0)))
                     vol_mult = max(0.85, min(1.15, 30.0 / vol60))
@@ -3468,16 +3668,19 @@ class ConsensusArenaExecutionBridge:
                             position_id, session_id, order_id, book, product_type, ticker, symbol,
                             instrument_key, direction, shares, entry_price, invested_notional_inr,
                             margin_used_inr, effective_leverage, margin_source,
-                            stop_loss_px, scheduled_exit, status, execution_env, current_price,
+                            stop_loss_px, initial_stop_loss_px, peak_price, scheduled_exit, status, execution_env, current_price,
                             unrealized_pnl_inr, entry_time, details_json
-                        ) VALUES (?, ?, NULL, 'BOOK1_SWING_CNC_CORE', 'CNC', ?, ?, ?, 'BUY', ?, ?, ?, ?, 1.0, 'CASH_1X_EXACT', ?, '20D_SCHEDULED_REBALANCE', 'OPEN', ?, ?, 0.0, ?, ?)
+                        ) VALUES (?, ?, NULL, 'BOOK1_SWING_CNC_CORE', 'CNC', ?, ?, ?, 'BUY', ?, ?, ?, ?, 1.0, 'CASH_1X_EXACT', ?, ?, ?, '20D_SCHEDULED_REBALANCE', 'OPEN', ?, ?, 0.0, ?, ?)
                         """,
                         (
                             pid, sid, sym, leader["symbol"], leader.get("instrument_key", ""),
-                            sh, epx, notional, notional, disaster_sl, exec_env, epx, now_s, json.dumps(leader),
+                            sh, epx, notional, notional, disaster_sl, disaster_sl, epx, exec_env, epx, now_s, json.dumps(leader),
                         ),
                     )
-                    if exec_env == "LIVE_UPSTOX":
+                    if exec_env == "LIVE_UPSTOX" and not self.simulation_mode:
+                        self._place_or_modify_book1_protective_gtt(
+                            conn, pid, leader.get("instrument_key", ""), sh, disaster_sl
+                        )
                         conn.commit()
                     free_cash -= notional
                     slots_to_open -= 1
@@ -3902,9 +4105,46 @@ class ConsensusArenaExecutionBridge:
                             closed_cnt += 1
                     else:
                         unreal = ((curr_px - epx) if sdir == "BUY" else (epx - curr_px)) * sh
+                        pos_keys = set(pos.keys())
+                        peak_prev = float(pos["peak_price"]) if ("peak_price" in pos_keys and pos["peak_price"] is not None) else epx
+                        init_sl = float(pos["initial_stop_loss_px"]) if ("initial_stop_loss_px" in pos_keys and pos["initial_stop_loss_px"] is not None) else sl
+                        new_peak_px = max(peak_prev, curr_px) if sdir == "BUY" else min(peak_prev, curr_px)
+                        new_sl = sl
+
+                        # Book 1 Wide Winner-Protection Ratchet (+20% close-confirmed gain -> lift floor to +0.5% breakeven)
+                        if prod == "CNC" and pos["book"] == "BOOK1_SWING_CNC_CORE" and sdir == "BUY" and epx > 0.0:
+                            gain_pct = round(((new_peak_px / epx) - 1.0) * 100.0, 6)
+                            if gain_pct >= self.BOOK1_WINNER_BE_TRIGGER_PCT:
+                                be_floor = round_nse_eq_tick(epx * (1.0 + self.BOOK1_WINNER_BE_FLOOR_PCT / 100.0))
+                                if be_floor > new_sl:
+                                    new_sl = be_floor
+                                    cur_gtt = (str(pos["broker_gtt_id"] or "").strip()) if "broker_gtt_id" in pos_keys else ""
+                                    if pos["execution_env"] == "LIVE_UPSTOX" and not self.simulation_mode and cur_gtt:
+                                        self._place_or_modify_book1_protective_gtt(
+                                            conn, pid, str(pos["instrument_key"] or ""), sh, new_sl, existing_gtt_id=cur_gtt
+                                        )
+
+                        # Book 2 +1.0R Close-Only Breakeven Lock (governs subsequent ticks/bars only)
+                        elif prod == "MIS" and pos["book"] == "BOOK2_INTRADAY_MIS_SNIFFER" and epx > 0.0:
+                            init_risk = abs(init_sl - epx)
+                            if init_risk > 0.0:
+                                if sdir == "SELL" and ((epx - curr_px) + 1e-9) >= (self.BOOK2_BE_LOCK_R_MULTIPLE * init_risk):
+                                    be_sl = round_nse_eq_tick(epx * 0.999)
+                                    if be_sl < new_sl:
+                                        new_sl = be_sl
+                                elif sdir == "BUY" and ((curr_px - epx) + 1e-9) >= (self.BOOK2_BE_LOCK_R_MULTIPLE * init_risk):
+                                    be_sl = round_nse_eq_tick(epx * 1.001)
+                                    if be_sl > new_sl:
+                                        new_sl = be_sl
+
                         conn.execute(
-                            "UPDATE consensus_v3_positions SET current_price = ?, unrealized_pnl_inr = ? WHERE position_id = ?",
-                            (round(curr_px, 2), round(unreal, 2), pid),
+                            """
+                            UPDATE consensus_v3_positions
+                            SET current_price = ?, unrealized_pnl_inr = ?, peak_price = ?,
+                                initial_stop_loss_px = COALESCE(initial_stop_loss_px, ?), stop_loss_px = ?
+                            WHERE position_id = ?
+                            """,
+                            (round(curr_px, 2), round(unreal, 2), round(new_peak_px, 2), init_sl, new_sl, pid),
                         )
                 return closed_cnt
 
@@ -3964,14 +4204,14 @@ class ConsensusArenaExecutionBridge:
                                     position_id, session_id, order_id, book, product_type, ticker, symbol,
                                     instrument_key, direction, shares, entry_price, invested_notional_inr,
                                     margin_used_inr, effective_leverage, margin_source,
-                                    stop_loss_px, scheduled_exit, status, execution_env, current_price,
+                                    stop_loss_px, initial_stop_loss_px, peak_price, scheduled_exit, status, execution_env, current_price,
                                     unrealized_pnl_inr, entry_time, details_json
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'LIVE_UPSTOX', ?, 0.0, ?, ?)
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'LIVE_UPSTOX', ?, 0.0, ?, ?)
                                 """,
                                 (
                                     pid, sid, oid, pr["book"], pr["product_type"], sym, pr["symbol"],
                                     pr["instrument_key"], sdir, filled_qty, avg_px, notional,
-                                    m_used, eff_lev, m_src, float(pr["stop_loss_px"]),
+                                    m_used, eff_lev, m_src, float(pr["stop_loss_px"]), float(pr["stop_loss_px"]), avg_px,
                                     pr["scheduled_exit_hm"] or "15:10", avg_px, now_s, _with_entry_slot_json(pr["details_json"]),
                                 ),
                             )
@@ -4003,15 +4243,15 @@ class ConsensusArenaExecutionBridge:
                                         position_id, session_id, order_id, book, product_type, ticker, symbol,
                                         instrument_key, direction, shares, entry_price, invested_notional_inr,
                                         margin_used_inr, effective_leverage, margin_source,
-                                        stop_loss_px, scheduled_exit, status, execution_env, current_price,
+                                        stop_loss_px, initial_stop_loss_px, peak_price, scheduled_exit, status, execution_env, current_price,
                                         unrealized_pnl_inr, entry_time, details_json
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'LIVE_UPSTOX', ?, 0.0, ?, ?)
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'LIVE_UPSTOX', ?, 0.0, ?, ?)
                                     """,
                                     (
                                         pid, sid, oid, pr["book"], pr["product_type"], sym, pr["symbol"],
                                         pr["instrument_key"], sdir, filled_qty, avg_px, notional,
                                         m_used, float(pr["effective_leverage"] or 1.0), str(pr["margin_source"] or "UPSTOX_API_VAR_ELM"),
-                                        float(pr["stop_loss_px"]), pr["scheduled_exit_hm"] or "15:10", avg_px, now_s, _with_entry_slot_json(pr["details_json"]),
+                                        float(pr["stop_loss_px"]), float(pr["stop_loss_px"]), avg_px, pr["scheduled_exit_hm"] or "15:10", avg_px, now_s, _with_entry_slot_json(pr["details_json"]),
                                     ),
                                 )
                                 conn.execute(
@@ -4056,15 +4296,15 @@ class ConsensusArenaExecutionBridge:
                                             position_id, session_id, order_id, book, product_type, ticker, symbol,
                                             instrument_key, direction, shares, entry_price, invested_notional_inr,
                                             margin_used_inr, effective_leverage, margin_source,
-                                            stop_loss_px, scheduled_exit, status, execution_env, current_price,
+                                            stop_loss_px, initial_stop_loss_px, peak_price, scheduled_exit, status, execution_env, current_price,
                                             unrealized_pnl_inr, entry_time, details_json
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'LIVE_UPSTOX', ?, 0.0, ?, ?)
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'LIVE_UPSTOX', ?, 0.0, ?, ?)
                                         """,
                                         (
                                             pid, sid, oid, pr["book"], pr["product_type"], sym, pr["symbol"],
                                             pr["instrument_key"], sdir, f_qty, f_px, notional,
                                             m_used, float(pr["effective_leverage"] or 1.0), str(pr["margin_source"] or "UPSTOX_API_VAR_ELM"),
-                                            float(pr["stop_loss_px"]), pr["scheduled_exit_hm"] or "15:10", f_px, now_s, _with_entry_slot_json(pr["details_json"]),
+                                            float(pr["stop_loss_px"]), float(pr["stop_loss_px"]), f_px, pr["scheduled_exit_hm"] or "15:10", f_px, now_s, _with_entry_slot_json(pr["details_json"]),
                                         ),
                                     )
                                     conn.execute(
@@ -4251,15 +4491,15 @@ class ConsensusArenaExecutionBridge:
                                 position_id, session_id, order_id, book, product_type, ticker, symbol,
                                 instrument_key, direction, shares, entry_price, invested_notional_inr,
                                 margin_used_inr, effective_leverage, margin_source,
-                                stop_loss_px, scheduled_exit, status, execution_env, current_price,
+                                stop_loss_px, initial_stop_loss_px, peak_price, scheduled_exit, status, execution_env, current_price,
                                 unrealized_pnl_inr, entry_time, details_json
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, 0.0, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, 0.0, ?, ?)
                             """,
                             (
                                 pid, sid, oid, pr["book"], pr["product_type"], sym, pr["symbol"],
                                 pr["instrument_key"], sdir, sh, lim, notional,
                                 m_used, eff_lev, m_src,
-                                float(pr["stop_loss_px"]),
+                                float(pr["stop_loss_px"]), float(pr["stop_loss_px"]), lim,
                                 pr["scheduled_exit_hm"] or "15:10", pr["execution_env"], lim, now_s, json.dumps(pos_details),
                             ),
                         )
@@ -4404,6 +4644,11 @@ class ConsensusArenaExecutionBridge:
                 return None, note
             if not is_emergency and exit_state.get("cooldown_until_iso") and now_s < str(exit_state["cooldown_until_iso"]):
                 return None, str(exit_state.get("last_block_note") or "HOLDINGS_EXIT_COOLDOWN_ACTIVE")
+
+            if pos["book"] == "BOOK1_SWING_CNC_CORE" and not self._cancel_book1_protective_gtt(conn, pos):
+                note = "GTT_CANCEL_PENDING_PREVENT_DOUBLE_SELL"
+                save(note)
+                return None, note
 
             order_shares = remaining
             if allow_broker_inventory_probe and action == "SELL" and ik.startswith("NSE_EQ|"):

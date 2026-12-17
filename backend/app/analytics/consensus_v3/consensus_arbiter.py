@@ -50,9 +50,11 @@ class ExitController:
                 stop_raw = max(raw_sl, limit_px + 0.35 * atr_px)
         else:
             if direction == "SELL":
-                stop_raw = max(float(item["session_high"]) * 1.0015, limit_px + 0.55 * atr_px)
+                raw_sl = max(float(item["session_high"]) * 1.0015, limit_px + 0.55 * atr_px)
+                stop_raw = max(limit_px + 0.05, min(raw_sl, limit_px * 1.018))
             else:
-                stop_raw = min(float(item["session_low"]) * 0.9985, limit_px - 0.55 * atr_px)
+                raw_sl = min(float(item["session_low"]) * 0.9985, limit_px - 0.55 * atr_px)
+                stop_raw = min(limit_px - 0.05, max(raw_sl, limit_px * 0.982))
         stop_px = round_nse_eq_tick(stop_raw)
         stop_dist_bps = round(abs(stop_px - limit_px) / max(1e-6, limit_px) * 10000.0, 1)
         return {
@@ -60,6 +62,8 @@ class ExitController:
             "stop_distance_bps": stop_dist_bps,
             "scheduled_squareoff_hm": "15:10",
             "limit_tif_minutes": 15,
+            "breakeven_lock_r_multiple": 1.0,
+            "max_sweep_stop_pct": 1.8,
             "exit_rule_version": "EXPLICIT_STRUCTURAL_SL_PLUS_1510_SQUAREOFF_V2",
             "ml_exit_challenger_active": False,
         }
@@ -72,6 +76,10 @@ class ExitController:
             "regime_shield_enabled": True,
             "corporate_action_split_guard": True,
             "hard_disaster_stop_pct": -14.0,
+            "winner_breakeven_trigger_pct": 20.0,
+            "winner_breakeven_floor_pct": 0.5,
+            "max_pairwise_corr_60d": 0.55,
+            "live_server_side_gtt_stop": True,
             "intra_cycle_institutional_breakdown_guard": True,
             "live_finbert_shock_sentinel": True,
             "exit_rule_version": "SCHEDULED_20D_HYSTERESIS_SHIELD_SMART_SENTINEL_V2",

@@ -880,12 +880,14 @@ class TestConsensusV3SixLayerInvariants(unittest.TestCase):
             conn.executemany("INSERT INTO fno_universe_cache VALUES (?)", [(t.replace(".NS", ""),) for t in tickers])
             base_d = datetime(2025, 11, 1)
             rows_1d = []
+            import math
             for d_off in range(265):
                 d_s = (base_d + timedelta(days=d_off)).strftime("%Y-%m-%d")
                 if d_s >= "2026-09-24":
                     break
-                px = 100.0 + d_off * 0.5
-                for t in tickers:
+                base_px = 100.0 + d_off * 0.5
+                for idx_t, t in enumerate(tickers):
+                    px = base_px + math.sin((d_off + 1) * (idx_t + 1) * 0.7) * 3.0
                     rows_1d.append((t, d_s, "1d", px, px * 1.01, px * 0.99, px, 200000.0))
             # Also seed 15m bars for 2026-09-24 .. 2026-10-16 (completed) + 25 forming bars on 2026-10-19
             rows_15m = []

@@ -171,6 +171,105 @@ def load_fno_eligible_set(conn: sqlite3.Connection) -> Set[str]:
     return out
 
 
+def compute_pairwise_60d_return_corr(
+    conn: sqlite3.Connection,
+    ticker_a: str,
+    ticker_b: str,
+    as_of_date: str,
+    lookback_days: int = 60,
+    min_overlap: int = 20,
+) -> Optional[float]:
+    """
+    Strictly causal (substr(date,1,10) <= as_of_date) Pearson correlation of daily simple returns
+    across the trailing `lookback_days` completed sessions, guarded against corporate-action jumps.
+    Returns None when fewer than `min_overlap` aligned return dates exist.
+    """
+    if not ticker_a or not ticker_b:
+        return None
+    if ticker_a == ticker_b:
+        return 1.0
+
+    def _load_daily_rets(sym: str) -> Dict[str, float]:
+        rows = conn.execute(
+            """
+            SELECT substr(date,1,10) AS d, close
+            FROM ohlcv
+            WHERE ticker = ? AND timeframe = '1d' AND substr(date,1,10) <= ?
+            ORDER BY d DESC LIMIT ?
+            """,
+            (sym, str(as_of_date)[:10], int(lookback_days) + 10),
+        ).fetchall()
+        seq = [(str(r[0]), float(r[1])) for r in reversed(rows) if r[1] is not None and float(r[1]) > 0.0]
+        rets: Dict[str, float] = {}
+        for idx in range(1, len(seq)):
+            d_cur, c_cur = seq[idx]
+            _, c_prev = seq[idx - 1]
+            if c_prev > 0.0:
+                ret = (c_cur / c_prev) - 1.0
+                if -0.35 < ret < 0.40:
+                    rets[d_cur] = ret
+        return rets
+
+    try:
+        rets_a = _load_daily_rets(ticker_a)
+        rets_b = _load_daily_rets(ticker_b)
+    except Exception:
+        return None
+
+    common_days = sorted(set(rets_a.keys()) & set(rets_b.keys()))[-int(lookback_days) :]
+    if len(common_days) < int(min_overlap):
+        return None
+
+    xs = [rets_a[d] for d in common_days]
+    ys = [rets_b[d] for d in common_days]
+    n = len(xs)
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    vx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    vy = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if vx <= 1e-12 or vy <= 1e-12:
+        return 0.0
+    corr = cov / (vx * vy)
+    return round(max(-1.0, min(1.0, corr)), 4)
+
+
+def exceeds_portfolio_correlation_cap(
+    conn: sqlite3.Connection,
+    candidate_ticker: str,
+    held_tickers: List[str],
+    as_of_date: str,
+    max_corr: float = 0.55,
+    lookback_days: int = 60,
+    min_overlap: int = 20,
+) -> Tuple[bool, Optional[float], Optional[str]]:
+    """
+    Checks whether `candidate_ticker` exceeds trailing `lookback_days` pairwise return correlation
+    `max_corr` against any ticker already held in `held_tickers` strictly <= `as_of_date`.
+    """
+    max_seen: Optional[float] = None
+    matched_held: Optional[str] = None
+    for ht in held_tickers:
+        if not ht or ht == candidate_ticker:
+            continue
+        c_val = compute_pairwise_60d_return_corr(
+            conn,
+            candidate_ticker,
+            ht,
+            as_of_date=as_of_date,
+            lookback_days=lookback_days,
+            min_overlap=min_overlap,
+        )
+        if c_val is None:
+            continue
+        if max_seen is None or c_val > max_seen:
+            max_seen = c_val
+            matched_held = ht
+        if c_val > float(max_corr):
+            return True, c_val, ht
+    return False, max_seen, matched_held
+
+
 def compute_rsi_14(closes: List[float]) -> float:
     if len(closes) < 15:
         return 50.0
