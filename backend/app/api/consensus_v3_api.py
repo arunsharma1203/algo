@@ -19,7 +19,7 @@ Exposes institutional endpoints for the 6-Layer Equity Consensus Sniffer & Funde
 """
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, HTTPException, Query
 
 from app.analytics.consensus_v3.orchestrator import get_consensus_v3_orchestrator
@@ -56,22 +56,27 @@ def get_v3_signals(limit: int = Query(60, ge=1, le=200)) -> Dict[str, Any]:
 def get_v3_positions(
     limit: int = Query(100, ge=1, le=300),
     reconcile: bool = Query(False),
+    ledger: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
     try:
         orch = get_consensus_v3_orchestrator()
         if reconcile:
             orch.bridge.reconcile_orders_and_positions()
-        return orch.bridge.get_positions_and_reservations(limit=limit)
+        return orch.bridge.get_positions_and_reservations(limit=limit, ledger=ledger)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         logger.error(f"[ConsensusV3API] /positions error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/performance")
-def get_v3_performance() -> Dict[str, Any]:
+def get_v3_performance(ledger: Optional[str] = Query(None)) -> Dict[str, Any]:
     try:
         orch = get_consensus_v3_orchestrator()
-        return orch.get_performance_vs_baseline()
+        return orch.get_performance_vs_baseline(ledger=ledger)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         logger.error(f"[ConsensusV3API] /performance error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -88,10 +93,12 @@ def get_v3_diagnostics() -> Dict[str, Any]:
 
 
 @router.get("/equity-curve")
-def get_v3_equity_curve() -> Dict[str, Any]:
+def get_v3_equity_curve(ledger: Optional[str] = Query(None)) -> Dict[str, Any]:
     try:
         orch = get_consensus_v3_orchestrator()
-        return orch.bridge.get_equity_curve_and_calendar()
+        return orch.bridge.get_equity_curve_and_calendar(ledger=ledger)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         logger.error(f"[ConsensusV3API] /equity-curve error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))

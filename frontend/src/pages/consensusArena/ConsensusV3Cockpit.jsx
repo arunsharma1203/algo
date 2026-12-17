@@ -47,6 +47,7 @@ const INITIAL_META = {
 export default function ConsensusV3Cockpit() {
   const [subTab, setSubTab] = useState('overview');
   const [arenaEraView, setArenaEraView] = useState('v3_prospective');
+  const [ledgerView, setLedgerView] = useState('AUTO');
   const [statusData, setStatusData] = useState(null);
   const [signalsData, setSignalsData] = useState(null);
   const [positionsData, setPositionsData] = useState(null);
@@ -134,6 +135,10 @@ export default function ConsensusV3Cockpit() {
   );
 
   const refreshAllSlices = useCallback(async () => {
+    const ledgerQs = ledgerView !== 'AUTO' ? `ledger=${encodeURIComponent(ledgerView)}` : '';
+    const posUrl = ledgerQs ? `${V3_BASE}/positions?limit=100&${ledgerQs}` : `${V3_BASE}/positions?limit=100`;
+    const perfUrl = ledgerQs ? `${V3_BASE}/performance?${ledgerQs}` : `${V3_BASE}/performance`;
+    const eqUrl = ledgerQs ? `${V3_BASE}/equity-curve?${ledgerQs}` : `${V3_BASE}/equity-curve`;
     await Promise.all([
       fetchSlice('status', `${V3_BASE}/status`, (d) => {
         setStatusData(d);
@@ -161,13 +166,13 @@ export default function ConsensusV3Cockpit() {
         }
       }),
       fetchSlice('signals', `${V3_BASE}/signals?limit=60`, setSignalsData),
-      fetchSlice('positions', `${V3_BASE}/positions?limit=100`, setPositionsData),
-      fetchSlice('performance', `${V3_BASE}/performance`, setPerfData),
+      fetchSlice('positions', posUrl, setPositionsData),
+      fetchSlice('performance', perfUrl, setPerfData),
       fetchSlice('diagnostics', `${V3_BASE}/diagnostics`, setDiagData),
       fetchSlice('intents', `${V3_BASE}/live/order-intents?limit=30`, setLiveIntents),
-      fetchSlice('equity', `${V3_BASE}/equity-curve`, setEquityData),
+      fetchSlice('equity', eqUrl, setEquityData),
     ]);
-  }, [fetchSlice]);
+  }, [fetchSlice, ledgerView]);
 
   useEffect(() => {
     refreshAllSlices();
@@ -496,6 +501,11 @@ export default function ConsensusV3Cockpit() {
   const b2Approved = signalsData?.book2_approved || [];
   const b2Abstained = signalsData?.book2_abstained || [];
   const b1Leaders = signalsData?.book1_rebalance_leaders || [];
+  const ledgerCounts = positionsData?.ledger_counts || {};
+  const displayedLedger = positionsData?.accounting?.active_ledger || liveStatus?.accounting?.active_ledger || 'PAPER_SHADOW';
+  const displayedLedgerLabel = displayedLedger === 'LIVE_UPSTOX' ? 'Live Upstox' : 'Paper Shadow';
+  const isViewingPaperWhileLiveExists =
+    displayedLedger === 'PAPER_SHADOW' && ((ledgerCounts.live_open || 0) > 0 || !liveStatus?.simulation_mode);
 
   return (
     <div className="space-y-4">
@@ -515,36 +525,104 @@ export default function ConsensusV3Cockpit() {
         onRunBook1Rebalance={handleRunBook1Rebalance}
       />
 
-      {/* OptionSnifferAdvance-Style 5-Tab Navigation Bar */}
+      {/* OptionSnifferAdvance-Style 5-Tab Navigation Bar + Read-Only Ledger Switcher */}
       <nav
         aria-label="Consensus V3 workspace sections"
-        className="bg-white rounded-xl border border-slate-200 p-1.5 flex flex-wrap gap-1 shadow-2xs"
+        className="bg-white rounded-xl border border-slate-200 p-1.5 flex flex-wrap items-center justify-between gap-2 shadow-2xs"
       >
-        {COCKPIT_TABS.map((t) => {
-          const Icon = t.icon;
-          const active = subTab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setSubTab(t.id)}
-              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                active
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-              }`}
-            >
-              <Icon size={14} />
-              <span>{t.label}</span>
-              {t.id === 'positions' && (openPositions.length > 0 || pendOrders.length > 0) && (
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-400 text-slate-950 font-black">
-                  {openPositions.length + pendOrders.length}
-                </span>
-              )}
-            </button>
-          );
-        })}
+        <div className="flex flex-wrap gap-1">
+          {COCKPIT_TABS.map((t) => {
+            const Icon = t.icon;
+            const active = subTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setSubTab(t.id)}
+                className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  active
+                    ? 'bg-slate-900 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                }`}
+              >
+                <Icon size={14} />
+                <span>{t.label}</span>
+                {t.id === 'positions' && (openPositions.length > 0 || pendOrders.length > 0) && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-400 text-slate-950 font-black">
+                    {openPositions.length + pendOrders.length}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-lg border border-slate-200">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 px-1.5">
+            View Ledger:
+          </span>
+          <button
+            type="button"
+            onClick={() => setLedgerView('LIVE_UPSTOX')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold transition-all cursor-pointer ${
+              displayedLedger === 'LIVE_UPSTOX'
+                ? 'bg-emerald-700 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+            }`}
+          >
+            <span>Live Upstox</span>
+            {(ledgerCounts.live_open || 0) > 0 && (
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-black ${
+                  displayedLedger === 'LIVE_UPSTOX'
+                    ? 'bg-emerald-900 text-emerald-100'
+                    : 'bg-emerald-100 text-emerald-800'
+                }`}
+              >
+                {ledgerCounts.live_open}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setLedgerView('PAPER_SHADOW')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold transition-all cursor-pointer ${
+              displayedLedger === 'PAPER_SHADOW'
+                ? 'bg-sky-700 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+            }`}
+          >
+            <span>Paper Shadow</span>
+            {(ledgerCounts.paper_open || 0) > 0 && (
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-black ${
+                  displayedLedger === 'PAPER_SHADOW'
+                    ? 'bg-sky-900 text-sky-100'
+                    : 'bg-sky-100 text-sky-800'
+                }`}
+              >
+                {ledgerCounts.paper_open}
+              </span>
+            )}
+          </button>
+        </div>
       </nav>
+
+      {isViewingPaperWhileLiveExists && (
+        <div className="bg-sky-50 border border-sky-200 rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-sky-900">
+          <span>
+            Viewing <strong>Paper Shadow</strong> ledger (read-only view switch) — your live Upstox holdings,
+            margin, and arm status remain completely untouched.
+          </span>
+          <button
+            type="button"
+            onClick={() => setLedgerView('LIVE_UPSTOX')}
+            className="px-2.5 py-1 rounded-md bg-sky-700 hover:bg-sky-600 text-white font-bold text-[11px] cursor-pointer"
+          >
+            Switch back to Live Upstox
+          </button>
+        </div>
+      )}
 
       {/* ── TAB 1: OVERVIEW & PRESERVED CONSENSUS GAME ARENA ──────────────── */}
       {subTab === 'overview' && (
@@ -819,7 +897,10 @@ export default function ConsensusV3Cockpit() {
             </div>
 
             {arenaEraView === 'v3_prospective' ? (
-              <ConsensusV3EquityPanel equityData={equityData} accounting={liveStatus?.accounting} />
+              <ConsensusV3EquityPanel
+                equityData={equityData}
+                accounting={equityData?.accounting || positionsData?.accounting || liveStatus?.accounting}
+              />
             ) : (
               <ConsensusGameArena />
             )}
@@ -1073,15 +1154,30 @@ export default function ConsensusV3Cockpit() {
           {/* Open Funded Positions */}
           <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-2xs space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-bold text-slate-900">Open Funded Equity Positions ({openPositions.length})</h2>
-              <button
-                type="button"
-                disabled={syncingHoldings}
-                onClick={handleSyncHoldings}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white disabled:opacity-50 cursor-pointer"
-              >
-                {syncingHoldings ? 'Syncing with Upstox...' : 'Sync & Reconcile Upstox Holdings'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-bold text-slate-900">
+                  Open Funded Equity Positions — {displayedLedgerLabel} ({openPositions.length})
+                </h2>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                    displayedLedger === 'LIVE_UPSTOX'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-sky-50 text-sky-800 border-sky-200'
+                  }`}
+                >
+                  {displayedLedger}
+                </span>
+              </div>
+              {displayedLedger === 'LIVE_UPSTOX' && (
+                <button
+                  type="button"
+                  disabled={syncingHoldings}
+                  onClick={handleSyncHoldings}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white disabled:opacity-50 cursor-pointer"
+                >
+                  {syncingHoldings ? 'Syncing with Upstox...' : 'Sync & Reconcile Upstox Holdings'}
+                </button>
+              )}
             </div>
             {holdingsSyncInfo?.upstox_only_holdings?.length > 0 && (
               <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-mono">
@@ -1168,9 +1264,20 @@ export default function ConsensusV3Cockpit() {
 
           {/* Closed Audit Ledger & Live Broker Intents */}
           <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-2xs space-y-3">
-            <h2 className="text-sm font-bold text-slate-900">
-              Closed Positions Audit Ledger ({closedPositions.length}) &amp; Live Broker Intents ({liveIntents.length})
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-bold text-slate-900">
+                Closed Positions Audit Ledger — {displayedLedgerLabel} ({closedPositions.length}) &amp; Live Broker Intents ({liveIntents.length})
+              </h2>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                  displayedLedger === 'LIVE_UPSTOX'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-sky-50 text-sky-800 border-sky-200'
+                }`}
+              >
+                {displayedLedger}
+              </span>
+            </div>
             {closedPositions.length === 0 ? (
               <p className="text-xs text-slate-500">No closed Consensus V3 positions recorded yet.</p>
             ) : (

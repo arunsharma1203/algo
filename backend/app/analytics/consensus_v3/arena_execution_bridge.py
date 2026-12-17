@@ -437,6 +437,20 @@ class ConsensusArenaExecutionBridge:
             pass
         return self.shadow_session_id
 
+    def resolve_ledger_session_id(self, ledger: Optional[str] = None) -> Optional[str]:
+        """Resolve an explicit read-only ledger selector (`AUTO` / `LIVE_UPSTOX` / `PAPER_SHADOW`)."""
+        if ledger is None:
+            return None
+        raw = str(ledger).strip()
+        if not raw or raw.upper() == "AUTO":
+            return None
+        key = raw.upper()
+        if key in ("PAPER", "PAPER_SHADOW", "SHADOW") or raw == self.shadow_session_id:
+            return self.shadow_session_id
+        if key in ("LIVE", "LIVE_UPSTOX") or raw == self.live_session_id:
+            return self.live_session_id
+        raise ValueError(f"Unsupported ledger '{ledger}'. Allowed values: AUTO, LIVE_UPSTOX, PAPER_SHADOW.")
+
     @property
     def current_pin(self) -> str:
         return self._current_pin
@@ -4986,10 +5000,34 @@ class ConsensusArenaExecutionBridge:
             "retry_pending_positions": retry_pending,
         }
 
-    def get_positions_and_reservations(self, limit: Optional[int] = 100) -> Dict[str, Any]:
-        acct = self.get_arena_accounting()
+    def get_positions_and_reservations(self, limit: Optional[int] = 100, ledger: Optional[str] = None) -> Dict[str, Any]:
+        session_override = self.resolve_ledger_session_id(ledger)
+        acct = self.get_arena_accounting(session_override=session_override)
         sid = acct["session_id"]
+        ledger_counts = {
+            "live_open": 0,
+            "live_closed": 0,
+            "paper_open": 0,
+            "paper_closed": 0,
+        }
         with self._conn() as conn:
+            counts_rows = conn.execute(
+                """
+                SELECT session_id, status, COUNT(*) AS cnt
+                FROM consensus_v3_positions
+                WHERE session_id IN (?, ?)
+                GROUP BY session_id, status
+                """,
+                (self.live_session_id, self.shadow_session_id),
+            ).fetchall()
+            for cr in counts_rows:
+                prefix = "live" if cr["session_id"] == self.live_session_id else "paper"
+                st_val = str(cr["status"] or "")
+                cnt_val = int(cr["cnt"] or 0)
+                if st_val in ("OPEN", "EXIT_RETRY_PENDING"):
+                    ledger_counts[f"{prefix}_open"] += cnt_val
+                elif st_val == "CLOSED":
+                    ledger_counts[f"{prefix}_closed"] += cnt_val
             if limit is None:
                 pend = [
                     dict(r)
@@ -5040,6 +5078,8 @@ class ConsensusArenaExecutionBridge:
             p["sector"] = resolve_fno_sector(p.get("symbol", ""))
         return {
             "accounting": acct,
+            "requested_ledger": (str(ledger).strip().upper() if ledger else "AUTO"),
+            "ledger_counts": ledger_counts,
             "pending_reserved_orders": [p for p in pend if p["status"] == "PENDING_RESERVED"],
             "recent_order_reservations": pend,
             "open_positions": open_p,
@@ -5057,12 +5097,13 @@ class ConsensusArenaExecutionBridge:
                 ).fetchall()
             ]
 
-    def get_equity_curve_and_calendar(self) -> Dict[str, Any]:
+    def get_equity_curve_and_calendar(self, ledger: Optional[str] = None) -> Dict[str, Any]:
         """
         Builds the strictly era-isolated Prospective V3 Equity Curve & Session P&L Calendar
         directly from `consensus_v3_arena_state` and `consensus_v3_positions` (zero V1/V2 replay contamination).
         """
-        acct = self.get_arena_accounting()
+        session_override = self.resolve_ledger_session_id(ledger)
+        acct = self.get_arena_accounting(session_override=session_override)
         sid = acct["session_id"]
         funded = float(acct["funded_capital_inr"])
         now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

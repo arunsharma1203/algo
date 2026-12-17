@@ -447,14 +447,15 @@ class ConsensusV3Orchestrator:
         except Exception:
             return {}
 
-    def get_performance_vs_baseline(self) -> Dict[str, Any]:
+    def get_performance_vs_baseline(self, ledger: Optional[str] = None) -> Dict[str, Any]:
         """Returns audited pre-test walk-forward/lockbox baselines alongside live prospective v3 Arena metrics."""
+        sid = self.bridge.resolve_ledger_session_id(ledger) or self.bridge.session_id
         with self._rw_conn() as conn:
             closed = [
                 dict(r)
                 for r in conn.execute(
                     "SELECT * FROM consensus_v3_positions WHERE session_id = ? AND status = 'CLOSED' ORDER BY exit_time ASC",
-                    (self.bridge.session_id,),
+                    (sid,),
                 ).fetchall()
             ]
         wins = [c for c in closed if float(c["net_pnl_inr"]) > 0]
@@ -466,6 +467,7 @@ class ConsensusV3Orchestrator:
         return {
             "prospective_forward_v3": {
                 "protocol_id": PROTOCOL_ID,
+                "active_ledger": "LIVE_UPSTOX" if sid == self.bridge.live_session_id else "PAPER_SHADOW",
                 "closed_trades": len(closed),
                 "win_rate_pct": round(len(wins) / max(1, len(closed)) * 100.0, 1) if closed else 0.0,
                 "net_pnl_inr": round(sum(float(c["net_pnl_inr"]) for c in closed), 2),
