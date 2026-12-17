@@ -385,8 +385,13 @@ def check_spot_futures_sync(
         reason = spot_quote.get("source_timestamp_error") or fut_quote.get("source_timestamp_error")
         return {"ok": False, "verifiable": False, "reason": reason or "UNVERIFIABLE_MISSING_SOURCE_TS_OR_CONTRACT"}
     price_kind = fut_quote.get("basis_price_kind", "LEGACY_LTP")
-    if expected_fut_contract and expected_fut_contract.get("basis_price_kind", "LEGACY_LTP") != price_kind:
-        return {"ok": False, "verifiable": False, "reason": "OPEN_BASIS_PRICE_KIND_MISMATCH"}
+    expected_kind = expected_fut_contract.get("basis_price_kind", "LEGACY_LTP") if expected_fut_contract else None
+    open_basis_fallback_used = False
+    if expected_kind is not None and expected_kind != price_kind:
+        if expected_kind == "CAUSAL_1M_CANDLE_CLOSE" and price_kind == "FUTURES_BOOK_MID":
+            open_basis_fallback_used = True
+        else:
+            return {"ok": False, "verifiable": False, "reason": "OPEN_BASIS_PRICE_KIND_MISMATCH"}
 
     if now_ms is not None:
         sp_avail = _int_pos(spot_quote.get("availability_ts_ms"))
@@ -434,6 +439,7 @@ def check_spot_futures_sync(
         "fut_trading_symbol": str(fut_quote.get("trading_symbol") or fut_quote["instrument_key"]).strip(),
         "basis_pts": round(fut_ltp - spot_ltp, 4),
         "basis_price_kind": price_kind,
+        "open_basis_fallback_used": open_basis_fallback_used,
         "ts_spot_ms": ts_spot,
         "ts_fut_ms": ts_fut,
         "skew_ms": skew_ms,

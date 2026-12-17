@@ -2511,6 +2511,8 @@ class V2UnifiedEventEngine:
                 "availability_ts_ms": s_close_ms,
                 "exchange_ltt_ms": s_close_ms,
                 "source_ts_proven": True,
+                "basis_price_kind": "CAUSAL_1M_CANDLE_CLOSE",
+                "source_timestamp_kind": "CAUSAL_1M_CANDLE_CLOSE",
             }
             fq = {
                 "instrument_key": fut_contract_meta["instrument_key"],
@@ -2521,6 +2523,8 @@ class V2UnifiedEventEngine:
                 "availability_ts_ms": f_close_ms,
                 "exchange_ltt_ms": f_close_ms,
                 "source_ts_proven": True,
+                "basis_price_kind": "CAUSAL_1M_CANDLE_CLOSE",
+                "source_timestamp_kind": "CAUSAL_1M_CANDLE_CLOSE",
             }
             expected_c = self.open_basis_samples[0] if self.open_basis_samples else None
             chk = check_spot_futures_sync(
@@ -2545,6 +2549,7 @@ class V2UnifiedEventEngine:
             "sample_count": len(pts_list),
             "sample_basis_pts": pts_list,
             "aggregation": "MEDIAN_0915_0929_CAUSAL_1M_BACKFILL",
+            "open_basis_fallback_used": True,
         }
         if self.persist_bars_and_checkpoints and self.session_date:
             self._persist_session_snapshot_locked(self.session_date)
